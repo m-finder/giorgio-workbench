@@ -88,42 +88,32 @@ impl MindMapPalette {
         }
     }
 
-    fn branch_and_depth<'a>(node: &'a MindNode, nodes: &'a [MindNode]) -> (&'a MindNode, usize) {
-        let mut branch = node;
-        let mut depth: usize = 0;
-        for _ in 0..nodes.len() {
-            let Some(parent) = branch
+    fn depth(node: &MindNode, nodes: &[MindNode]) -> usize {
+        let mut current = node;
+        for depth in 0..nodes.len() {
+            let Some(parent) = current
                 .parent
                 .as_ref()
                 .and_then(|id| nodes.iter().find(|n| &n.id == id))
             else {
-                break;
+                return depth;
             };
-            depth += 1;
-            if parent.parent.is_none() {
-                break;
-            }
-            branch = parent;
+            current = parent;
         }
-        (branch, depth)
+        nodes.len()
     }
 
     pub fn node_color(self, node: &MindNode, nodes: &[MindNode]) -> Option<Color> {
         if self == Self::Default && node.parent.is_none() {
             return None;
         }
-        let (_, depth) = Self::branch_and_depth(node, nodes);
+        let depth = Self::depth(node, nodes);
         let index = depth.saturating_sub(usize::from(self == Self::Default));
         Some(Color::hex(self.colors()[index % 6]))
     }
 
     pub fn branch_color(self, node: &MindNode, nodes: &[MindNode]) -> Option<Color> {
-        let (branch, _) = Self::branch_and_depth(node, nodes);
-        let root = branch.parent.as_ref()?;
-        let index = nodes
-            .iter()
-            .filter(|n| n.parent.as_ref() == Some(root))
-            .position(|n| n.id == branch.id)?;
+        let index = Self::depth(node, nodes).checked_sub(1)?;
         let colors = self.colors();
         Some(Color::hex(colors[index % colors.len()]))
     }
@@ -295,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_lines_follow_the_main_branch_independently_of_card_colours() {
+    fn branch_lines_follow_depth_independently_of_card_colours() {
         let mut document = crate::model::Document {
             mind_nodes: nodes(),
             mind_palette: MindMapPalette::Blue,
@@ -311,7 +301,7 @@ mod tests {
         document.mind_branch_palette = Some(MindMapPalette::Forest);
         assert_eq!(
             (lines, fill(&document)),
-            ([0, 1, 0, 0].map(|i| Color::hex(colors[i])), original),
+            ([0, 0, 1, 2].map(|i| Color::hex(colors[i])), original),
         );
     }
 

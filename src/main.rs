@@ -18,9 +18,9 @@ use giorgio_workbench::mindmap_render::ACCENT;
 use giorgio_workbench::{
     export,
     model::{
-        default_todo_columns, is_image_path, Card, Document, DocumentKind, MindMapGroup,
-        MindMapGroupKind, MindMapLayout, MindMapLinePattern, MindMapLineStyle, MindMapRelation,
-        MindNode, Workspace, WorkspaceEntry,
+        default_todo_columns, is_image_path, remap_folder_path, remap_folder_paths, Card, Document,
+        DocumentKind, MindMapGroup, MindMapGroupKind, MindMapLayout, MindMapLinePattern,
+        MindMapLineStyle, MindMapRelation, MindNode, Workspace, WorkspaceEntry,
     },
     palette,
 };
@@ -284,8 +284,7 @@ enum Create {
 
 impl App {
     fn new() -> Self {
-        let (demo, demo_entries) = demo_workspace();
-        let path = PathBuf::from("2026/2026-12/第二周.md");
+        let (demo, demo_entries, path) = demo_workspace();
         let document = demo[&path].clone();
         let mut app = Self {
             workspace: None,
@@ -338,10 +337,6 @@ impl App {
         if let Some(path) = &app.state_path {
             app.settings = Settings::load(path);
         }
-        app.view_states = app
-            .workspace_state()
-            .map(|state| state.views)
-            .unwrap_or_default();
         app.restore_workspace(std::env::args_os().nth(1).map(PathBuf::from));
         app
     }
@@ -928,7 +923,7 @@ impl App {
         let result = if let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) {
             fs::remove_file(root.join(&path))
         } else if self.demo.remove(&path).is_some()
-            && remove_demo_entry(&mut self.demo_entries, &path)
+            && take_demo_entry(&mut self.demo_entries, &path).is_some()
         {
             Ok(())
         } else {
@@ -940,14 +935,173 @@ impl App {
         self.canvas_views.remove(&path);
         self.refresh();
         if current {
-            self.path.clear();
             self.folder.clear();
-            self.document = Document::default();
-            self.image = None;
-            self.dirty = false;
-            self.view.history = history::History::default();
-            self.revision = self.revision.wrapping_add(1);
+            self.clear_document();
             self.save_workspace_state();
+        }
+    }
+
+    fn clear_document(&mut self) {
+        self.path.clear();
+        self.document = Document::default();
+        self.document_stamp = None;
+        self.image = None;
+        self.dirty = false;
+        self.selected_node = None;
+        self.selected_nodes.clear();
+        self.view.prepare_for_path(&self.path);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn rename_target_exists(&self, source: &Path, target: &Path) -> bool {
+        if let Some(workspace) = &self.workspace {
+            let target = workspace.root.join(target);
+            match target.symlink_metadata() {
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+                Ok(metadata) if metadata.is_symlink() => true,
+                Ok(_) => match (target.canonicalize(), workspace.root.join(source).canonicalize()) {
+                    (Ok(target), Ok(source)) => target != source,
+                    _ => true,
+                },
+            }
+        } else {
+            self.demo.contains_key(target) || find_entry(&self.demo_entries, target).is_some()
+        }
+    }
+
+    fn rename_folder(&mut self, source: &Path, name: &str) -> bool {
+        let name = name.trim();
+        if !valid_entry_name(name) {
+            self.error = Some("名称不能为空，也不能包含路径分隔符或特殊字符。".into());
+            return false;
+        }
+        self.change_entry(source, Some(&source.with_file_name(name)), true)
+    }
+
+    fn has_entry(&self, path: &Path, is_dir: bool) -> bool {
+        let entries = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.entries.as_slice())
+            .unwrap_or(&self.demo_entries);
+        find_entry(entries, path).is_some_and(|entry| entry.is_dir == is_dir)
+            && self.workspace.as_ref().is_none_or(|workspace| {
+                path.ancestors()
+                    .take_while(|p| !p.as_os_str().is_empty())
+                    .all(|p| {
+                        workspace.root.join(p).symlink_metadata().is_ok_and(|m| {
+                            if p == path && !is_dir {
+                                m.is_file()
+                            } else {
+                                m.is_dir()
+                            }
+                        })
+                    })
+            })
+    }
+
+    fn change_entry(&mut self, source: &Path, target: Option<&Path>, is_dir: bool) -> bool {
+        if !self.has_entry(source, is_dir) {
+            let message = if is_dir { "找不到文件夹。" } else { "找不到文件。" };
+            self.error = Some(message.into());
+            return false;
+        }
+        if let Some(target) = target {
+            if target == source {
+                return true;
+            }
+            if is_dir && target.starts_with(source) {
+                self.error = Some("不能将文件夹移入自身或其子文件夹。".into());
+                return false;
+            }
+            if !target
+                .parent()
+                .is_some_and(|p| p.as_os_str().is_empty() || self.has_entry(p, true))
+            {
+                self.error = Some("找不到目标文件夹。".into());
+                return false;
+            }
+            if self.rename_target_exists(source, target) {
+                self.error = Some("同名文件或文件夹已存在。".into());
+                return false;
+            }
+        }
+        let current = self.path.starts_with(source);
+        if current && !self.save_document() {
+            return false;
+        }
+        if let Some(workspace) = &mut self.workspace {
+            let path = workspace.root.join(source);
+            let result = match target {
+                Some(target) => fs::rename(path, workspace.root.join(target)),
+                None => fs::remove_dir_all(path),
+            };
+            if let Err(error) = result {
+                self.error = Some(error.to_string());
+                self.refresh();
+                return false;
+            }
+            if is_dir {
+                let result = workspace.update_folder_colors(source, target);
+                self.report(result);
+            }
+            self.refresh();
+        } else if let Some(mut entry) = take_demo_entry(&mut self.demo_entries, source) {
+            if let Some(target) = target {
+                entry.name = target
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                move_demo_entry(&mut entry, target.to_owned());
+                insert_demo_entry(&mut self.demo_entries, entry);
+            }
+            remap_folder_paths(&mut self.demo, source, target);
+        }
+
+        self.update_entry_state(source, target);
+        self.save_workspace_state();
+        true
+    }
+
+    fn update_entry_state(&mut self, source: &Path, target: Option<&Path>) {
+        let remap = |path| remap_folder_path(path, source, target);
+        self.folder = remap(std::mem::take(&mut self.folder))
+            .unwrap_or_else(|| source.parent().unwrap_or(Path::new("")).to_owned());
+        self.view.expanded = std::mem::take(&mut self.view.expanded)
+            .into_iter()
+            .filter_map(remap)
+            .collect();
+        if let Some(target) = target.filter(|path| path.parent() != source.parent()) {
+            for parent in target.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+                self.view.expanded.insert(parent.to_owned());
+            }
+        }
+        self.pending_color = self
+            .pending_color
+            .take()
+            .and_then(|(path, color, time)| Some((remap(path)?, color, time)));
+        remap_folder_paths(&mut self.canvas_views, source, target);
+        remap_folder_paths(&mut self.view_states, source, target);
+        if !self.path.starts_with(source) {
+            return;
+        }
+        let Some(path) = remap(self.path.clone()) else {
+            self.clear_document();
+            return;
+        };
+        if self.path == source {
+            self.folder = path.parent().unwrap_or(Path::new("")).to_owned();
+        }
+        self.path = path;
+        self.view.remember_path(&self.path);
+        if self.image.is_none() && self.document.kind == DocumentKind::Markdown {
+            let path = self.workspace.as_ref().map_or_else(
+                || self.path.clone(),
+                |workspace| workspace.root.join(&self.path),
+            );
+            let position = self.markdown_preview.reading_position();
+            self.markdown_preview.restore_position(path, position);
         }
     }
 
@@ -1026,22 +1180,7 @@ impl App {
             return false;
         }
         let path = self.path.with_file_name(format!("{title}.{extension}"));
-        if path != self.path
-            && (self.workspace.as_ref().is_some_and(|w| {
-                let target = w.root.join(&path);
-                target.symlink_metadata().is_ok()
-                    && (target.is_symlink()
-                        || match (
-                            target.canonicalize(),
-                            w.root.join(&self.path).canonicalize(),
-                        ) {
-                            (Ok(target), Ok(source)) => target != source,
-                            _ => true,
-                        })
-            }) || (self.workspace.is_none()
-                && (self.demo.contains_key(&path)
-                    || find_entry(&self.demo_entries, &path).is_some())))
-        {
+        if path != self.path && self.rename_target_exists(&self.path, &path) {
             self.error = Some("同名文件或文件夹已存在。".into());
             return false;
         }
@@ -1327,18 +1466,21 @@ fn rename_demo_entry(entries: &mut [WorkspaceEntry], path: &Path, renamed: &Path
     }
 }
 
-fn remove_demo_entry(entries: &mut Vec<WorkspaceEntry>, path: &Path) -> bool {
-    let before = entries.len();
-    let mut removed = false;
-    entries.retain_mut(|entry| {
-        if entry.path == path {
-            false
-        } else {
-            removed |= remove_demo_entry(&mut entry.children, path);
-            true
-        }
-    });
-    removed || entries.len() != before
+fn take_demo_entry(entries: &mut Vec<WorkspaceEntry>, path: &Path) -> Option<WorkspaceEntry> {
+    let index = entries.iter().position(|entry| path.starts_with(&entry.path))?;
+    if entries[index].path == path {
+        Some(entries.remove(index))
+    } else {
+        take_demo_entry(&mut entries[index].children, path)
+    }
+}
+
+fn move_demo_entry(entry: &mut WorkspaceEntry, path: PathBuf) {
+    entry.path = path;
+    for child in &mut entry.children {
+        let path = entry.path.join(&child.name);
+        move_demo_entry(child, path);
+    }
 }
 
 fn new_document(title: &str, kind: DocumentKind) -> Document {
@@ -1369,37 +1511,58 @@ fn new_document(title: &str, kind: DocumentKind) -> Document {
         ..Document::default()
     }
 }
-fn demo_workspace() -> (BTreeMap<PathBuf, Document>, Vec<WorkspaceEntry>) {
-    let mut docs = BTreeMap::new();
-    let mut board = new_document("第二周", DocumentKind::Todo);
+
+const DEMO_FOLDER: &str = "海岛漫游（演示）";
+
+fn demo_workspace() -> (BTreeMap<PathBuf, Document>, Vec<WorkspaceEntry>, PathBuf) {
+    let mut board = new_document("出发准备", DocumentKind::Todo);
     board.cards = [
-        ("瞧享 · 用户端添加礼品卡模块", "todo"),
-        ("瞧享 · 管理后台添加礼品卡模块", "todo"),
-        ("数据库新增字段与迁移", "todo"),
-        ("瞧享 · 门店任务增加数量角标", "in_progress"),
-        ("瞧享 · 添加门店任务菜单权限", "done"),
-        ("瞧享 · 区域后台增加门店任务清单", "done"),
-        ("瞧享 · 管理后台任务派发、验收", "done"),
-        ("瞧享 · 门店端任务认领与完成", "done"),
+        ("下载离线地图", "todo"),
+        ("给相机和备用电池充电", "todo"),
+        ("把防晒霜和雨衣放进背包", "todo"),
+        ("挑选看日落的地点", "in_progress"),
+        ("规划沿海骑行路线", "in_progress"),
+        ("订好往返船票", "done"),
+        ("预订渔港旁的民宿", "done"),
     ]
     .into_iter()
     .map(|(text, column_id)| Card {
         text: text.into(),
-        checked: false,
+        checked: column_id == "done",
         column_id: column_id.into(),
     })
     .collect();
-    docs.insert(PathBuf::from("2026/2026-12/第二周.md"), board);
-    let mut md = new_document("开始使用", DocumentKind::Markdown);
-    md.markdown = "# 让思考，井然有序\n\n一个安静的本地工作台。文字、任务与灵感，都在熟悉的 Markdown 文件中。\n\n## 四种记录方式\n\n- **Markdown**：写作与双栏预览\n- **Todo**：自定义栏目标题和数量，拖动卡片整理任务\n- **画板**：自由手绘、缩放与平移\n- **思维导图**：编辑节点、拖动布局\n\n## 今天的计划\n\n- [x] 打开我的工作台\n- [ ] 创建一个文件夹，选择喜欢的颜色\n- [ ] 导出一张透明背景 PNG\n\n> 使用 ⌘ / Ctrl + O 打开自己的文件夹。\n\n```rust\nfn main() {\n    println!(\"Less, but better.\");\n}\n```\n\n| 快捷键 | 操作 |\n| --- | --- |\n| ⌘ / Ctrl + S | 保存 |\n| ⌘ / Ctrl + O | 打开工作区 |\n".into();
-    docs.insert(PathBuf::from("开始使用.md"), md);
-    let mut map = new_document("产品灵感", DocumentKind::MindMap);
+
+    let mut itinerary = new_document("两日行程", DocumentKind::Markdown);
+    itinerary.markdown = "# 两日行程
+
+## 第一天 · 从渔港到灯塔
+
+坐早班船上岛。在码头租两辆自行车，沿着海岸线往西骑。
+
+| 时间 | 地点 | 安排 |
+| --- | --- | --- |
+| 09:00 | 渔港 | 逛早市，吃一碗鱼丸面 |
+| 14:00 | 白沙湾 | 拾贝壳，画一艘帆船 |
+| 17:00 | 西岸灯塔 | 等落日，拍灯塔剪影 |
+
+## 第二天 · 海边的清晨
+
+- [ ] 到东岸看日出
+- [ ] 在老街挑两张明信片
+- [ ] 午饭后还车，坐船返程
+
+> 如果下雨，就去港口的旧书店躲一会儿。
+"
+    .into();
+
+    let mut map = new_document("取景灵感", DocumentKind::MindMap);
     map.mind_nodes = [
-        ("root", "灵感工作台", [0.0, 0.0], None),
-        ("write", "专注写作", [-260.0, -115.0], Some("root")),
-        ("todo", "任务有序", [-260.0, 115.0], Some("root")),
-        ("draw", "自由画板", [260.0, -115.0], Some("root")),
-        ("map", "连接想法", [260.0, 115.0], Some("root")),
+        ("root", "海岛光影", [0.0, 0.0], None),
+        ("dawn", "晨雾里的渔船", [-220.0, -90.0], Some("root")),
+        ("noon", "白墙上的树影", [-220.0, 90.0], Some("root")),
+        ("dusk", "落日下的灯塔", [220.0, -90.0], Some("root")),
+        ("night", "水面上的渔火", [220.0, 90.0], Some("root")),
     ]
     .into_iter()
     .map(|(id, text, pos, parent)| MindNode {
@@ -1410,44 +1573,35 @@ fn demo_workspace() -> (BTreeMap<PathBuf, Document>, Vec<WorkspaceEntry>) {
         ..MindNode::default()
     })
     .collect();
-    docs.insert(PathBuf::from("杂项/产品灵感.md"), map);
-    let mut canvas = new_document("随手画", DocumentKind::Canvas);
-    canvas.strokes = vec![
+
+    let mut sketch = new_document("帆船速写", DocumentKind::Canvas);
+    sketch.strokes = vec![
         vec![
-            [-160.0, -90.0],
-            [-80.0, -130.0],
-            [0.0, -90.0],
-            [80.0, -130.0],
-            [160.0, -90.0],
+            [-132.0, 54.0],
+            [132.0, 54.0],
+            [87.0, 94.0],
+            [-95.0, 94.0],
+            [-132.0, 54.0],
         ],
-        vec![
-            [-160.0, -90.0],
-            [-160.0, 90.0],
-            [160.0, 90.0],
-            [160.0, -90.0],
-        ],
-        vec![[-50.0, 90.0], [-50.0, 0.0], [50.0, 0.0], [50.0, 90.0]],
+        vec![[0.0, 54.0], [0.0, -146.0]],
+        vec![[-10.0, -128.0], [-110.0, 40.0], [-10.0, 40.0], [-10.0, -128.0]],
+        vec![[10.0, -95.0], [98.0, 40.0], [10.0, 40.0], [10.0, -95.0]],
+        vec![[0.0, -146.0], [52.0, -132.0], [0.0, -118.0]],
+        vec![[-200.0, 106.0], [-60.0, 106.0]],
+        vec![[-22.0, 106.0], [190.0, 106.0]],
+        vec![[-95.0, 124.0], [64.0, 124.0]],
     ];
-    docs.insert(PathBuf::from("杂项/随手画.md"), canvas);
-    let mut entries = vec![];
-    for (path, color) in [
-        ("2025", palette::CORAL),
-        ("2026", palette::PURPLE),
-        ("2026/2026-11", palette::PURPLE),
-        ("2026/2026-12", palette::PURPLE),
-        ("操作记录", palette::ORANGE),
-        ("杂项", palette::TEAL),
-        ("images", palette::MINT),
-    ] {
-        insert_demo_entry(
-            &mut entries,
-            entry(Path::new(path), true, Some(&color_hex(color))),
-        );
+
+    let folder = Path::new(DEMO_FOLDER);
+    let mut root = entry(folder, true, Some(&color_hex(palette::TEAL)));
+    let mut docs = BTreeMap::new();
+    for document in [board, itinerary, map, sketch] {
+        let path = folder.join(format!("{}.md", document.title));
+        root.children.push(entry(&path, false, None));
+        docs.insert(path, document);
     }
-    for path in docs.keys() {
-        insert_demo_entry(&mut entries, entry(path, false, None));
-    }
-    (docs, entries)
+    let initial_path = root.children[0].path.clone();
+    (docs, vec![root], initial_path)
 }
 
 fn main() -> Result<(), cpui::Error> {
@@ -1502,8 +1656,7 @@ pub(crate) mod tests {
     }
 
     pub(super) fn app() -> App {
-        let (demo, demo_entries) = demo_workspace();
-        let path = PathBuf::from("2026/2026-12/第二周.md");
+        let (demo, demo_entries, path) = demo_workspace();
         App {
             document: demo[&path].clone(),
             image: None,
@@ -2138,10 +2291,12 @@ pub(crate) mod tests {
     fn real_workspace_allows_names_used_by_demo() {
         let root = TestWorkspace::new();
         let mut app = app();
+        fs::create_dir(root.0.join(DEMO_FOLDER)).unwrap();
         app.load_workspace(root.0.clone());
-        app.new_name = "开始使用.md".into();
+        app.folder = PathBuf::from(DEMO_FOLDER);
+        app.new_name = "两日行程.md".into();
         app.create_entry(Create::Document(DocumentKind::Markdown));
-        assert!(root.0.join("开始使用.md").is_file(), "{:?}", app.error);
+        assert!(root.0.join(DEMO_FOLDER).join("两日行程.md").is_file(), "{:?}", app.error);
     }
 
     #[test]
@@ -2185,8 +2340,8 @@ pub(crate) mod tests {
     fn duplicating_demo_documents_keeps_pending_edits_and_adds_a_tree_entry() {
         let mut app = app();
         let path = app.path.clone();
-        let first = path.with_file_name("第二周 副本.md");
-        let second = path.with_file_name("第二周 副本 2.md");
+        let first = path.with_file_name("出发准备 副本.md");
+        let second = path.with_file_name("出发准备 副本 2.md");
         app.document.markdown = "尚未保存".into();
         app.changed();
         app.duplicate_entry(path.clone());

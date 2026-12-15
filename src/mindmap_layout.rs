@@ -1,10 +1,12 @@
 use crate::mindmap_render::{
-    node_half_height, node_half_width, paint_connection_with_end, paint_line_end, patterned_line,
-    NODE_HALF_HEIGHT, NODE_HALF_WIDTH,
+    connection_endpoints, node_half_height, node_half_width, paint_connection_with_end,
+    paint_line_end, patterned_line, patterned_polyline, NODE_HALF_HEIGHT, NODE_HALF_WIDTH,
 };
 use crate::model::{
-    MindMapLayout, MindMapLineEnd, MindMapLinePattern, MindMapLineStyle, MindMapLineWidth, MindNode,
+    Document, MindMapLayout, MindMapLineEnd, MindMapLinePattern, MindMapLineStyle, MindMapLineWidth,
+    MindNode,
 };
+use crate::obsidian_canvas::visible_segment;
 use cpui::{Color, Painter, Rect};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -832,6 +834,153 @@ pub fn paint_structure_grid(
     }
 }
 
+fn connection_layout(
+    structure: MindMapStructure,
+    layout: MindMapLayout,
+    parent: &MindNode,
+    child: &MindNode,
+) -> MindMapLayout {
+    match structure {
+        MindMapStructure::MindMap if child.pos[0] < parent.pos[0] => MindMapLayout::Left,
+        MindMapStructure::MindMap => MindMapLayout::Right,
+        _ => layout,
+    }
+}
+
+fn branch_axes((x, y): (f32, f32), layout: MindMapLayout) -> (f32, f32) {
+    match layout {
+        MindMapLayout::Right => (x, y),
+        MindMapLayout::Left => (-x, y),
+        MindMapLayout::Down => (y, x),
+    }
+}
+
+struct RightAngleBranches {
+    layout: MindMapLayout,
+    from: (f32, f32),
+    gap: f32,
+    targets: Vec<(f32, f32)>,
+    color: Color,
+}
+
+impl RightAngleBranches {
+    fn paint(
+        &self,
+        painter: &mut Painter<'_>,
+        width: f32,
+        pattern: MindMapLinePattern,
+        end: MindMapLineEnd,
+    ) {
+        let point = |x, y| branch_axes((x, y), self.layout);
+        let (x, y) = self.from;
+        let clearance = match end {
+            MindMapLineEnd::None => 0.0,
+            MindMapLineEnd::Bar => 2.0,
+            MindMapLineEnd::Square | MindMapLineEnd::ReverseTriangle => 5.0,
+            MindMapLineEnd::Circle => 6.0,
+            MindMapLineEnd::Triangle | MindMapLineEnd::Diamond => 7.0,
+            MindMapLineEnd::ReverseArrow => 11.0,
+            _ => 8.0,
+        };
+        let rail = x + (self.gap - clearance * width).clamp(self.gap * 0.25, self.gap * 0.5);
+        let from = point(x, y);
+        let bend = point(rail, y);
+        if pattern == MindMapLinePattern::Solid {
+            let (low, high) = self.targets.iter().fold((y, y), |(low, high), &(_, cross)| {
+                (low.min(cross), high.max(cross))
+            });
+            painter.line(from, bend, width, self.color);
+            if low < high {
+                painter.line(point(rail, low), point(rail, high), width, self.color);
+            }
+        }
+        for &(along, cross) in &self.targets {
+            let start = point(rail, cross);
+            let to = point(along, cross);
+            if pattern == MindMapLinePattern::Solid {
+                painter.line(start, to, width, self.color);
+            } else {
+                patterned_polyline(painter, &[from, bend, start, to], width, self.color, pattern);
+            }
+            if end != MindMapLineEnd::None {
+                let size = width.min((along - rail) / clearance);
+                paint_line_end(painter, start, to, size, self.color, end);
+            }
+        }
+    }
+}
+
+pub fn paint_mindmap_connections(
+    painter: &mut Painter<'_>,
+    document: &Document,
+    origin: (f32, f32),
+    zoom: f32,
+) {
+    let structure = document.mind_structure;
+    let pattern = document.mind_line_pattern;
+    if structure.is_table() || pattern == MindMapLinePattern::None {
+        return;
+    }
+    let (w, h) = painter.size();
+    let theme = *painter.theme();
+    let center = |node: &MindNode| (origin.0 + node.pos[0] * zoom, origin.1 + node.pos[1] * zoom);
+    let width = document.mind_line_width.width();
+    let shared = document.mind_line_style == MindMapLineStyle::RightAngle
+        && matches!(structure, MindMapStructure::Logic | MindMapStructure::MindMap);
+    let nodes: BTreeMap<_, _> = document
+        .mind_nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut branches = BTreeMap::new();
+    for child in &document.mind_nodes {
+        let Some(&parent) = child.parent.as_deref().and_then(|id| nodes.get(id)) else {
+            continue;
+        };
+        let visible = visible_segment(center(parent), center(child), w, h);
+        if shared {
+            let layout = connection_layout(structure, document.mind_layout, parent, child);
+            let (from, to) = connection_endpoints((parent, child), origin, zoom, layout);
+            let from = branch_axes(from, layout);
+            let to = branch_axes(to, layout);
+            let gap = to.0 - from.0;
+            if gap > 0.0 {
+                let key = (parent.id.as_str(), layout == MindMapLayout::Left);
+                let group = branches.entry(key).or_insert_with(|| RightAngleBranches {
+                    layout,
+                    from,
+                    gap,
+                    targets: Vec::new(),
+                    color: document.mind_connection_color(child, theme),
+                });
+                group.gap = group.gap.min(gap);
+                if visible {
+                    group.targets.push(to);
+                }
+                continue;
+            }
+        }
+        if visible {
+            paint_structure_connection_with_end(
+                painter,
+                (parent, child),
+                origin,
+                zoom,
+                document.mind_layout,
+                structure,
+                document.mind_line_style,
+                pattern,
+                width,
+                document.mind_connection_color(child, theme),
+                document.mind_line_end,
+            );
+        }
+    }
+    for group in branches.values().filter(|group| !group.targets.is_empty()) {
+        group.paint(painter, width * zoom, pattern, document.mind_line_end);
+    }
+}
+
 pub fn paint_structure_connection(
     painter: &mut Painter<'_>,
     nodes: (&MindNode, &MindNode),
@@ -910,11 +1059,7 @@ pub fn paint_structure_connection_with_end(
                 | MindMapLineStyle::Arc
         )
     {
-        let layout = match structure {
-            MindMapStructure::MindMap if child.pos[0] < parent.pos[0] => MindMapLayout::Left,
-            MindMapStructure::MindMap => MindMapLayout::Right,
-            _ => layout,
-        };
+        let layout = connection_layout(structure, layout, parent, child);
         paint_connection_with_end(
             painter, nodes, origin, zoom, layout, style, pattern, width, color, end,
         );

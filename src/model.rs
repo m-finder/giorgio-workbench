@@ -605,6 +605,21 @@ impl Workspace {
         let color = color.into();
         let mut folder_colors = self.folder_colors.clone();
         folder_colors.insert(relative_path.to_path_buf(), color.clone());
+        self.save_folder_colors(folder_colors)?;
+        set_entry_color(&mut self.entries, relative_path, &color);
+        Ok(())
+    }
+
+    pub fn update_folder_colors(&mut self, source: &Path, target: Option<&Path>) -> io::Result<()> {
+        let mut colors = self.folder_colors.clone();
+        remap_folder_paths(&mut colors, source, target);
+        if colors != self.folder_colors {
+            self.save_folder_colors(colors)?;
+        }
+        Ok(())
+    }
+
+    fn save_folder_colors(&mut self, folder_colors: BTreeMap<PathBuf, String>) -> io::Result<()> {
         let metadata = WorkspaceMetadata { folder_colors };
         atomic_write(
             &self.root.join(WORKSPACE_FILE),
@@ -612,9 +627,31 @@ impl Workspace {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
         )?;
         self.folder_colors = metadata.folder_colors;
-        set_entry_color(&mut self.entries, relative_path, &color);
         Ok(())
     }
+}
+
+pub fn remap_folder_path(path: PathBuf, source: &Path, target: Option<&Path>) -> Option<PathBuf> {
+    if path == source {
+        target.map(Path::to_owned)
+    } else if let Ok(suffix) = path.strip_prefix(source) {
+        target.map(|target| target.join(suffix))
+    } else if target.is_some_and(|target| path.starts_with(target)) {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+pub fn remap_folder_paths<T>(
+    paths: &mut BTreeMap<PathBuf, T>,
+    source: &Path,
+    target: Option<&Path>,
+) {
+    *paths = std::mem::take(paths)
+        .into_iter()
+        .filter_map(|(path, value)| Some((remap_folder_path(path, source, target)?, value)))
+        .collect();
 }
 
 fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {

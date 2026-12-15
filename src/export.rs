@@ -1,4 +1,4 @@
-use crate::mindmap_layout::{paint_structure_connection_with_end, paint_structure_grid};
+use crate::mindmap_layout::{paint_mindmap_connections, paint_structure_grid};
 #[cfg(test)]
 use crate::mindmap_render::node_appearance;
 use crate::mindmap_render::{
@@ -300,27 +300,7 @@ impl cpui::App for MindMapExport {
                     (false, false),
                 );
             }
-            for node in &self.document.mind_nodes {
-                if let Some(parent) = node
-                    .parent
-                    .as_ref()
-                    .and_then(|id| self.document.mind_nodes.iter().find(|node| &node.id == id))
-                {
-                    paint_structure_connection_with_end(
-                        p,
-                        (parent, node),
-                        self.origin,
-                        1.0,
-                        self.document.mind_layout,
-                        self.document.mind_structure,
-                        self.document.mind_line_style,
-                        self.document.mind_line_pattern,
-                        self.document.mind_line_width.width(),
-                        self.document.mind_connection_color(node, *p.theme()),
-                        self.document.mind_line_end,
-                    );
-                }
-            }
+            paint_mindmap_connections(p, &self.document, self.origin, 1.0);
             for node in &self.document.mind_nodes {
                 paint_node_with_style(
                     p,

@@ -70,8 +70,9 @@ pub(crate) struct ViewState {
     removing_column: Option<String>,
     reveal_column: bool,
     color_folder: Option<(PathBuf, Color)>,
+    removing_folder: Option<PathBuf>,
     document_name: Option<String>,
-    file_name: Option<(String, bool)>,
+    file_name: Option<EntryRename>,
     about_image: Option<cpui::Bitmap>,
     pub(crate) image_zoomed: bool,
     collapse_icon: Option<(Color, cpui::Bitmap)>,
@@ -149,9 +150,76 @@ struct CardSlots {
     space: f32,
 }
 
+struct EntryDrag {
+    path: PathBuf,
+    is_dir: bool,
+    label: String,
+}
+
+struct EntryRename {
+    path: PathBuf,
+    is_dir: bool,
+    name: String,
+    select_all: bool,
+}
+
+impl EntryRename {
+    fn new(entry: &WorkspaceEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            is_dir: entry.is_dir,
+            name: entry_label(entry).to_owned(),
+            select_all: true,
+        }
+    }
+}
+
+fn entry_label(entry: &WorkspaceEntry) -> &str {
+    if entry.is_dir {
+        &entry.name
+    } else {
+        entry.name.trim_end_matches(".md")
+    }
+}
+
+fn file_icon(path: &Path) -> IconName {
+    if is_image_path(path) {
+        IconName::Image
+    } else {
+        IconName::FileText
+    }
+}
+
+fn sidebar_color(mut color: Color, theme: &cpui::Theme) -> Color {
+    let luminance = |c: Color| {
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    };
+    let highlight = theme.muted.mix(theme.selection, theme.selection.a);
+    let background = luminance(highlight) + 0.05;
+    let step = if theme.is_dark() { 0.05 } else { -0.05 };
+    for _ in 0..20 {
+        let foreground = luminance(color) + 0.05;
+        if foreground.max(background) / foreground.min(background) >= 4.5 {
+            return color;
+        }
+        color.r = (color.r + step).clamp(0.0, 1.0);
+        color.g = (color.g + step).clamp(0.0, 1.0);
+        color.b = (color.b + step).clamp(0.0, 1.0);
+    }
+    theme.foreground
+}
+
 enum TreeAction {
     Open(PathBuf),
-    Rename(PathBuf),
+    Rename(EntryRename),
+    Move(EntryDrag, PathBuf),
     Folder(PathBuf),
     Toggle(PathBuf),
     Color(PathBuf, Color),
@@ -334,6 +402,7 @@ impl App {
                                 .children(|ui| {
                                     ui.with_theme(
                                         cpui::Theme {
+                                            accent: sidebar_color(theme.accent, &theme),
                                             motion: 0.0,
                                             ..theme
                                         },
@@ -470,9 +539,6 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let background = theme.muted;
-        let selected_icon = theme
-            .accent
-            .mix(theme.foreground, if theme.is_dark() { 0.15 } else { 0.55 });
         let icon_color = theme.foreground;
         let collapse_icon = match self.view.collapse_icon.as_ref() {
             Some((color, icon)) if *color == icon_color => icon.clone(),
@@ -706,21 +772,27 @@ impl App {
                     &mut rows,
                 );
                 let mut action = None;
-                let mut name_to_save = None;
-                ui.list(rows.len())
+                let mut save_name = false;
+                let mut last_row_bottom = None;
+                let list = ui
+                    .list(rows.len())
                     .fill()
                     .row_height(38)
                     .row_key(|i| &rows[i].0.path)
                     .show(|ui, index| {
                         let (entry, depth) = rows[index];
                         let selected = self.path == entry.path;
+                        let can_hover = ui.drag_payload::<EntryDrag>().is_none_or(|drag| {
+                            entry.is_dir
+                                && !entry.path.starts_with(&drag.path)
+                                && drag.path.parent() != Some(entry.path.as_path())
+                        });
                         let indent = depth as u32 * 15;
                         let expanded =
                             self.view.expanded.contains(&entry.path) || !query.is_empty();
-                        let color = entry
-                            .color
-                            .as_deref()
-                            .and_then(parse_color)
+                        let color = entry.color.as_deref().and_then(parse_color);
+                        let folder_color = color
+                            .map(|color| sidebar_color(color, &theme))
                             .unwrap_or(theme.muted_foreground);
                         let (_, response) = ui
                             .row()
@@ -732,7 +804,9 @@ impl App {
                             .items_center()
                             .rounded(theme.radius)
                             .when(selected, |row| row.bg(theme.selection))
-                            .when(!selected, |row| row.hover(|style| style.bg(theme.selection)))
+                            .when(!selected && can_hover, |row| {
+                                row.hover(|style| style.bg(theme.selection))
+                            })
                             .children_with_response(|ui| {
                                 if entry.is_dir {
                                     if ui
@@ -757,52 +831,59 @@ impl App {
                                         IconName::Folder
                                     })
                                     .size(16)
-                                    .text_color(color);
+                                    .text_color(folder_color);
                                 } else {
                                     ui.column().w(20).children(|_| {});
-                                    ui.icon(if is_image_path(&entry.path) {
-                                        IconName::Image
-                                    } else {
-                                        IconName::FileText
-                                    })
-                                    .size(16)
-                                    .text_color(if selected {
-                                        selected_icon
-                                    } else {
-                                        theme.muted_foreground
-                                    });
+                                    ui.icon(file_icon(&entry.path))
+                                        .size(16)
+                                        .text_color(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.muted_foreground
+                                        });
                                 }
-                                if let Some((name, select_name)) =
-                                    self.view.file_name.as_mut().filter(|_| selected)
+                                if let Some(rename) = self
+                                    .view
+                                    .file_name
+                                    .as_mut()
+                                    .filter(|rename| rename.path == entry.path)
                                 {
                                     let edit = ui
-                                        .text_input(name)
+                                        .text_input(&mut rename.name)
                                         .small()
                                         .w_fill()
-                                        .aria_label("文件名称")
+                                        .aria_label(if entry.is_dir {
+                                            "文件夹名称"
+                                        } else {
+                                            "文件名称"
+                                        })
                                         .autofocus()
                                         .response();
-                                    if std::mem::take(select_name) {
-                                        ui.select_text(&edit, 0..name.len());
+                                    if std::mem::take(&mut rename.select_all) {
+                                        ui.select_text(&edit, 0..rename.name.len());
                                     }
                                     if ui.key_pressed(cpui::Key::Escape) {
                                         self.view.file_name = None;
                                         ui.clear_focus();
                                     } else if edit.submitted() || edit.lost_focus() {
-                                        name_to_save = Some(std::mem::take(name));
+                                        save_name = true;
                                     }
                                 } else {
-                                    ui.text(entry.name.trim_end_matches(".md"))
+                                    ui.text(entry_label(entry))
                                         .w_fill()
                                         .truncate()
                                         .when(selected, |text| text.font_medium())
-                                        .text_color(if entry.is_dir {
-                                            color
+                                        .text_color(if entry.is_dir && color.is_some() {
+                                            folder_color
                                         } else {
                                             theme.foreground
                                         });
                                 }
                             });
+                        if index + 1 == rows.len() {
+                            let rect = response.rect();
+                            last_row_bottom = Some(rect.y + rect.h);
+                        }
                         if response.clicked() && action.is_none() {
                             if entry.is_dir {
                                 action = Some(TreeAction::Folder(entry.path.clone()));
@@ -814,10 +895,22 @@ impl App {
                             action = Some(if entry.is_dir {
                                 TreeAction::Toggle(entry.path.clone())
                             } else {
-                                TreeAction::Rename(entry.path.clone())
+                                TreeAction::Rename(EntryRename::new(entry))
+                            });
+                        }
+                        if self.view.file_name.is_none() {
+                            ui.drag_source(&response, || EntryDrag {
+                                path: entry.path.clone(),
+                                is_dir: entry.is_dir,
+                                label: entry_label(entry).to_owned(),
                             });
                         }
                         if entry.is_dir {
+                            if let Some(drag) = ui.drop_target::<EntryDrag>(&response).drop() {
+                                if !entry.path.starts_with(&drag.path) {
+                                    action = Some(TreeAction::Move(drag, entry.path.clone()));
+                                }
+                            }
                             ui.context_menu(&response).children(|ui| {
                                 ui.menu_label("文件夹");
                                 if ui
@@ -829,8 +922,20 @@ impl App {
                                     self.create = Some(Create::Document(DocumentKind::Markdown));
                                     self.new_name.clear();
                                 }
+                                if ui.menu_item("重命名").icon(IconName::Edit).clicked() {
+                                    action = Some(TreeAction::Rename(EntryRename::new(entry)));
+                                }
+                                if ui
+                                    .menu_item("删除")
+                                    .icon(IconName::Trash)
+                                    .danger()
+                                    .clicked()
+                                {
+                                    self.view.removing_folder = Some(entry.path.clone());
+                                }
                                 ui.menu_separator();
                                 ui.menu_label("文件夹颜色");
+                                let color = color.unwrap_or(theme.muted_foreground);
                                 if let Some(preset) = color_presets(ui, color, true) {
                                     action = Some(TreeAction::SetColor(entry.path.clone(), preset));
                                 }
@@ -867,24 +972,78 @@ impl App {
                             });
                         }
                     });
-                if let Some(name) = name_to_save {
-                    self.view.file_name = (!self.rename_document(&name)).then_some((name, false));
+                if last_row_bottom.is_some_and(|bottom| {
+                    ui.pointer().is_some_and(|(_, y)| y > bottom)
+                }) {
+                    if let Some(drag) = ui.drop_target::<EntryDrag>(&list).drop() {
+                        action = Some(TreeAction::Move(drag, PathBuf::new()));
+                    }
+                }
+                let dragging_nested_entry = ui.drag_payload::<EntryDrag>().is_some_and(|drag| {
+                    drag.path.parent().is_some_and(|p| !p.as_os_str().is_empty())
+                });
+                let was_dragging = ui.local_mut("nested-entry-drag", || false, |active| {
+                    std::mem::replace(active, dragging_nested_entry)
+                });
+                if dragging_nested_entry || was_dragging {
+                    let (_, root) = ui
+                        .row()
+                        .w_fill()
+                        .h(36)
+                        .px(6)
+                        .gap(6)
+                        .items_center()
+                        .rounded(theme.radius)
+                        .bg(theme.surface)
+                        .hover(|style| style.bg(theme.selection))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::FolderOpen).size(16);
+                            ui.text("工作区根目录");
+                        });
+                    if let Some(drag) = ui.drop_target::<EntryDrag>(&root).drop() {
+                        action = Some(TreeAction::Move(drag, PathBuf::new()));
+                    }
+                }
+                if let Some(drag) = ui.drag_payload::<EntryDrag>() {
+                    let name = drag.label.clone();
+                    let icon = if drag.is_dir {
+                        IconName::Folder
+                    } else {
+                        file_icon(&drag.path)
+                    };
+                    ui.drag_preview(|ui| {
+                        ui.row().gap(6).items_center().max_w(220).children(|ui| {
+                            ui.icon(icon).size(16);
+                            ui.text(name).truncate();
+                        });
+                    });
+                }
+                if let Some(rename) = self.view.file_name.take_if(|_| save_name) {
+                    let saved = if rename.is_dir {
+                        self.rename_folder(&rename.path, &rename.name)
+                    } else {
+                        self.rename_document(&rename.name)
+                    };
+                    if !saved {
+                        self.view.file_name = Some(rename);
+                        return;
+                    }
                 }
                 match action {
                     Some(TreeAction::Open(path)) => self.open_document(path),
-                    Some(TreeAction::Rename(path)) => {
-                        self.open_document(path.clone());
-                        if self.path == path {
+                    Some(TreeAction::Rename(rename)) => {
+                        if !rename.is_dir {
+                            self.open_document(rename.path.clone());
+                        }
+                        if rename.is_dir || self.path == rename.path {
                             self.view.document_name = None;
-                            self.view.file_name = Some((
-                                path.file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .trim_end_matches(".md")
-                                    .to_owned(),
-                                true,
-                            ));
+                            self.view.file_name = Some(rename);
                             ui.request_repaint();
+                        }
+                    }
+                    Some(TreeAction::Move(drag, parent)) => {
+                        if let Some(name) = drag.path.file_name() {
+                            self.change_entry(&drag.path, Some(&parent.join(name)), drag.is_dir);
                         }
                     }
                     Some(TreeAction::Folder(path)) => self.folder = path,
@@ -2095,6 +2254,32 @@ impl App {
             });
             if self.create.is_none() {
                 ui.close_dialog("create-entry");
+            }
+        }
+        if ui.dialog_dismissed("remove-folder") {
+            self.view.removing_folder = None;
+        }
+        if let Some(path) = self.view.removing_folder.clone() {
+            if !ui.is_dialog_open("remove-folder") {
+                ui.open_dialog("remove-folder");
+            }
+            let mut confirm = false;
+            let mut cancel = false;
+            ui.dialog("remove-folder").title("删除文件夹").children(|ui| {
+                ui.column().w_fill().gap(16).children(|ui| {
+                    ui.text(format!("永久删除“{}”及其全部内容？", path.display())).w_fill();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        cancel = ui.button("取消").ghost().clicked();
+                        confirm = ui.button("删除文件夹").danger().clicked();
+                    });
+                });
+            });
+            if confirm || cancel {
+                self.view.removing_folder = None;
+                ui.close_dialog("remove-folder");
+                if confirm {
+                    self.change_entry(&path, None, true);
+                }
             }
         }
         if ui.dialog_dismissed("folder-color") {
@@ -3828,7 +4013,7 @@ mod tests {
         let mut session = Session::new(DocumentKind::Markdown);
         let path = session.app.path.clone();
         let expanded = session.app.view.expanded.clone();
-        session.app.search = "第二周".into();
+        session.app.search = "出发准备".into();
         session.frame();
         session.click_label("折叠侧边栏");
         session.frame();
@@ -3858,7 +4043,7 @@ mod tests {
                 "# 折叠后继续编辑".into(),
                 &path,
                 "# 展开后继续编辑",
-                "第二周",
+                "出发准备",
                 &expanded,
                 false,
             ),
@@ -3937,7 +4122,7 @@ mod tests {
     #[test]
     fn sidebar_actions_collapse_the_tree_and_open_folder_creation() {
         let mut session = Session::new(DocumentKind::Markdown);
-        session.app.search = "第二周".into();
+        session.app.search = "出发准备".into();
         session.frame();
         session.click_label("全部折叠");
         assert_eq!(
@@ -4343,8 +4528,8 @@ mod tests {
     #[test]
     fn folder_colors_are_visible_and_apply_directly_from_the_context_menu() {
         let mut session = Session::new(DocumentKind::Todo);
-        let path = PathBuf::from("2025");
-        let entry = session.text_bounds("2025");
+        let path = PathBuf::from(DEMO_FOLDER);
+        let entry = session.text_bounds(DEMO_FOLDER);
         session.context.input.pointer = Some((
             ((entry.x0 + entry.x1) / 2.0) as f32,
             ((entry.y0 + entry.y1) / 2.0) as f32,
@@ -4392,7 +4577,7 @@ mod tests {
     #[test]
     fn folder_color_presets_can_be_selected_without_opening_the_custom_picker() {
         let mut session = Session::new(DocumentKind::Todo);
-        let path = PathBuf::from("2026");
+        let path = PathBuf::from(DEMO_FOLDER);
         session.app.view.color_folder = Some((path.clone(), COLORS[0]));
         session.frame();
         session.frame();
@@ -4626,7 +4811,7 @@ mod tests {
     #[test]
     fn double_clicking_a_file_edits_its_name_in_the_sidebar() {
         let mut session = Session::new(DocumentKind::Todo);
-        session.double_click_file("开始使用");
+        session.double_click_file("两日行程");
         let tree = session.context.accessibility();
         let input = &tree
             .nodes
@@ -4644,9 +4829,9 @@ mod tests {
                     .map(|bounds| bounds.x1 <= 248.0 && bounds.y0 > 100.0),
             ),
             (
-                &PathBuf::from("开始使用.md"),
+                &Path::new(DEMO_FOLDER).join("两日行程.md"),
                 cpui::accesskit::Role::TextInput,
-                Some("开始使用"),
+                Some("两日行程"),
                 Some(true),
             ),
         );
@@ -4687,12 +4872,12 @@ mod tests {
     #[test]
     fn leaving_a_file_rename_saves_before_opening_another_file() {
         let mut session = Session::new(DocumentKind::Todo);
-        session.double_click_file("第二周");
+        session.double_click_file("出发准备");
         session.context.input.keys.push(Key::SelectAll);
         session.frame();
         session.context.input.text = "新的周计划".into();
         session.frame();
-        let bounds = session.text_bounds("开始使用");
+        let bounds = session.text_bounds("两日行程");
         session.click((
             ((bounds.x0 + bounds.x1) / 2.0) as f32,
             ((bounds.y0 + bounds.y1) / 2.0) as f32,
@@ -4704,14 +4889,14 @@ mod tests {
                 session
                     .app
                     .demo
-                    .contains_key(Path::new("2026/2026-12/新的周计划.md")),
+                    .contains_key(&Path::new(DEMO_FOLDER).join("新的周计划.md")),
                 session
                     .app
                     .demo
-                    .contains_key(Path::new("2026/2026-12/第二周.md")),
+                    .contains_key(&Path::new(DEMO_FOLDER).join("出发准备.md")),
                 session.app.view.file_name.is_none(),
             ),
-            (&PathBuf::from("开始使用.md"), true, false, true),
+            (&Path::new(DEMO_FOLDER).join("两日行程.md"), true, false, true),
         );
     }
 
@@ -4720,7 +4905,7 @@ mod tests {
         let mut session = Session::new(DocumentKind::Todo);
         let path = session.app.path.clone();
         let document = session.app.document.clone();
-        session.double_click_file("第二周");
+        session.double_click_file("出发准备");
         session.context.input.keys.push(Key::SelectAll);
         session.frame();
         session.context.input.text = "放弃修改".into();
@@ -4742,7 +4927,7 @@ mod tests {
     fn an_invalid_file_name_can_be_corrected_in_the_sidebar() {
         let mut session = Session::new(DocumentKind::Todo);
         let path = session.app.path.clone();
-        session.double_click_file("第二周");
+        session.double_click_file("出发准备");
         session.context.input.text = "无效/名称".into();
         session.frame();
         session.context.input.keys.push(Key::Enter);

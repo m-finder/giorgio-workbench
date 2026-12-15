@@ -281,6 +281,17 @@ pub fn paint_connection_with_end(
     if pattern == MindMapLinePattern::None {
         return;
     }
+    let (from, to) = connection_endpoints(nodes, origin, zoom, layout);
+    let tangent = paint_branch_shape(painter, from, to, layout, style, width * zoom, pattern, color);
+    paint_line_end(painter, tangent, to, width * zoom, color, end);
+}
+
+pub(crate) fn connection_endpoints(
+    nodes: (&MindNode, &MindNode),
+    origin: (f32, f32),
+    zoom: f32,
+    layout: MindMapLayout,
+) -> ((f32, f32), (f32, f32)) {
     let (parent, child) = nodes;
     let parent_half_width = node_half_width(parent) * zoom;
     let parent_half_height = node_half_height(parent) * zoom;
@@ -294,7 +305,7 @@ pub fn paint_connection_with_end(
         origin.0 + child.pos[0] * zoom,
         origin.1 + child.pos[1] * zoom,
     );
-    let (from, to) = match layout {
+    match layout {
         MindMapLayout::Down => (
             (parent.0, parent.1 + parent_half_height),
             (child.0, child.1 - child_half_height),
@@ -307,9 +318,7 @@ pub fn paint_connection_with_end(
             (parent.0 - parent_half_width, parent.1),
             (child.0 + child_half_width, child.1),
         ),
-    };
-    let tangent = paint_branch_shape(painter, from, to, layout, style, width * zoom, pattern, color);
-    paint_line_end(painter, tangent, to, width * zoom, color, end);
+    }
 }
 
 pub fn paint_branch_shape(

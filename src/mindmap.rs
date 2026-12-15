@@ -1,10 +1,11 @@
-use crate::drawing::{paint_selection, visible_segment, world_point};
+use crate::drawing::{paint_selection, world_point};
 use crate::style_color::{format_color, style_color};
 use crate::*;
 use cpui::{Color, CursorIcon, IconName, Key, Rect, Sizing, Ui};
 use giorgio_workbench::mindmap_layout::{
-    arrange_mindmap_with_options, paint_structure_connection_with_end, paint_structure_grid,
-    MindMapLayoutOptions, MindMapStructure, MindMapTableStyle, DEFAULT_LEVEL_SPACING,
+    arrange_mindmap_with_options, paint_mindmap_connections, paint_structure_connection_with_end,
+    paint_structure_grid, MindMapLayoutOptions, MindMapStructure, MindMapTableStyle,
+    DEFAULT_LEVEL_SPACING,
 };
 use giorgio_workbench::mindmap_render::{
     group_hit_test, group_label_bounds, node_font,
@@ -1726,36 +1727,7 @@ impl App {
                                     ),
                                 );
                             }
-                            for node in &self.document.mind_nodes {
-                                let Some(parent) = node.parent.as_ref().and_then(|id| {
-                                    self.document.mind_nodes.iter().find(|node| &node.id == id)
-                                }) else {
-                                    continue;
-                                };
-                                let from = (
-                                    origin.0 + parent.pos[0] * self.zoom,
-                                    origin.1 + parent.pos[1] * self.zoom,
-                                );
-                                let to = (
-                                    origin.0 + node.pos[0] * self.zoom,
-                                    origin.1 + node.pos[1] * self.zoom,
-                                );
-                                if visible_segment(from, to, w, h) {
-                                    paint_structure_connection_with_end(
-                                        p,
-                                        (parent, node),
-                                        origin,
-                                        self.zoom,
-                                        self.document.mind_layout,
-                                        self.document.mind_structure,
-                                        self.document.mind_line_style,
-                                        self.document.mind_line_pattern,
-                                        self.document.mind_line_width.width(),
-                                        self.document.mind_connection_color(node, theme),
-                                        self.document.mind_line_end,
-                                    );
-                                }
-                            }
+                            paint_mindmap_connections(p, &self.document, origin, self.zoom);
                             for relation in &self.document.mind_relations {
                                 paint_relation(
                                     p,
@@ -2129,7 +2101,7 @@ impl App {
                     });
                     if let (Some(id), Some(key)) = (node_id, add_key) {
                         ui.take_key(key);
-                        let parent = if key == Key::Enter {
+                        let parent = if key == Key::Tab {
                             Some(id.clone())
                         } else {
                             self.document
@@ -2138,8 +2110,10 @@ impl App {
                                 .find(|node| &node.id == id)
                                 .and_then(|node| node.parent.clone())
                         };
-                        self.add_node(parent);
-                        ui.request_repaint();
+                        if parent.is_some() || layout_options.free_branches {
+                            self.add_node(parent);
+                            ui.request_repaint();
+                        }
                     } else if text_changed {
                         if !remove_requested {
                             history_edit = self
@@ -3455,8 +3429,8 @@ mod tests {
     fn delete_keys_remove_the_clicked_node_and_its_descendants() {
         for key in [Key::Delete, Key::Backspace] {
             let mut session = Session::new();
-            session.key(Key::Enter);
-            session.key(Key::Enter);
+            session.key(Key::Tab);
+            session.key(Key::Tab);
             session.click(session.center());
             session.key(key);
             assert_eq!(
@@ -3497,8 +3471,8 @@ mod tests {
     #[test]
     fn node_context_menu_deletes_the_right_clicked_node() {
         let mut session = Session::new();
-        session.key(Key::Enter);
         session.key(Key::Tab);
+        session.key(Key::Enter);
         let center = session.center();
         let pos = session.app.document.mind_nodes[1].pos;
         session.click(center);
@@ -4053,8 +4027,8 @@ mod tests {
     #[test]
     fn reselecting_a_structure_restores_its_layout_and_disables_other_directions() {
         let mut session = Session::with_style_panel();
-        session.key(Key::Enter);
         session.key(Key::Tab);
+        session.key(Key::Enter);
         session.app.view.mindmap.stop_editing();
         session.frame();
         session.click_label("画布");
@@ -4101,8 +4075,8 @@ mod tests {
     #[test]
     fn structure_presets_rearrange_nodes_without_changing_their_content() {
         let mut session = Session::with_style_panel();
-        session.key(Key::Enter);
         session.key(Key::Tab);
+        session.key(Key::Enter);
         let original: Vec<_> = session
             .app
             .document
@@ -4236,7 +4210,7 @@ mod tests {
     #[test]
     fn choosing_a_layout_repositions_existing_nodes_and_marks_the_document_dirty() {
         let mut session = Session::with_style_panel();
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         let before = session.app.document.mind_nodes[1].pos;
         session.app.view.mindmap.stop_editing();
         session.frame();
@@ -4316,7 +4290,7 @@ mod tests {
     fn deleting_a_node_keeps_annotations_on_remaining_nodes() {
         for label in ["外框", "总结"] {
             let mut session = Session::new();
-            session.key(Key::Enter);
+            session.key(Key::Tab);
             let center = session.center();
             let pos = session.app.document.mind_nodes[1].pos;
             session.click(center);
@@ -4334,7 +4308,7 @@ mod tests {
     #[test]
     fn multiple_nodes_can_be_grouped_and_the_annotation_pattern_changed() {
         let mut session = Session::with_style_panel();
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         let center = session.center();
         session.command_click(center);
         assert_eq!(session.app.selected_nodes.len(), 2);
@@ -4386,7 +4360,7 @@ mod tests {
     #[test]
     fn selected_nodes_can_be_connected_with_a_dashed_relation() {
         let mut session = Session::new();
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         let center = session.center();
         session.command_click(center);
         session.click_label("关联");
@@ -4398,7 +4372,7 @@ mod tests {
     #[test]
     fn a_relation_can_be_created_by_clicking_its_target_node() {
         let mut session = Session::new();
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         let from = session.app.selected_node.clone().unwrap();
         let positions: Vec<_> = session
             .app
@@ -4446,7 +4420,7 @@ mod tests {
     #[test]
     fn releasing_on_the_relation_source_cancels_the_relation() {
         let mut session = Session::new();
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         session.click_label("关联");
         let center = session.center();
         let pos = session.app.document.mind_nodes[1].pos;
@@ -4469,7 +4443,7 @@ mod tests {
             "删除",
         ] {
             let mut session = Session::new();
-            session.key(Key::Enter);
+            session.key(Key::Tab);
             session.click_label("关联");
             match cancel {
                 "escape" => session.key(Key::Escape),
@@ -4556,7 +4530,7 @@ mod tests {
             ] {
                 let mut session = Session::new();
                 if child {
-                    session.key(Key::Enter);
+                    session.key(Key::Tab);
                 }
                 session.app.zoom = zoom;
                 session.app.pan = pan;
@@ -4592,7 +4566,7 @@ mod tests {
     #[test]
     fn double_clicking_a_node_keeps_its_text_in_place() {
         let mut session = Session::new();
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         let canvas = session.center();
         let pos = session.app.document.mind_nodes[1].pos;
         let center = (canvas.0 + pos[0], canvas.1 + pos[1]);
@@ -4629,7 +4603,7 @@ mod tests {
         let center = session.center();
         session.click((center.0 - 150.0, center.1 + 150.0));
         session.double_click(center);
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         assert_eq!(
             session.app.document.mind_nodes[1].parent.as_deref(),
             Some("root")
@@ -4638,11 +4612,16 @@ mod tests {
 
     #[test]
     fn single_click_enables_node_creation_shortcuts() {
-        for (key, parent) in [(Key::Enter, Some("root")), (Key::Tab, None)] {
+        for (key, parent) in [(Key::Tab, Some("root")), (Key::Enter, None)] {
             let mut session = Session::new();
             let center = session.center();
             session.click((center.0 - 150.0, center.1 + 150.0));
             session.click(center);
+            if key == Key::Enter {
+                session.key(Key::Enter);
+                assert_eq!(session.app.document.mind_nodes.len(), 1);
+                session.app.document.mind_layout_options.free_branches = true;
+            }
             session.key(key);
             assert_eq!(
                 session.app.document.mind_nodes[1].parent.as_deref(),
@@ -4653,13 +4632,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_adds_a_child_and_tab_adds_a_sibling() {
+    fn tab_adds_a_child_and_enter_adds_a_sibling() {
         let mut session = Session::new();
         session.context.input.push_key(Key::SelectAll);
         session.context.input.text = "子主题".into();
         session.frame();
-        session.key(Key::Enter);
         session.key(Key::Tab);
+        session.key(Key::Enter);
         assert_eq!(
             session
                 .app
@@ -4679,7 +4658,7 @@ mod tests {
     #[test]
     fn new_nodes_open_their_inline_editor() {
         let mut session = Session::new();
-        session.key(Key::Enter);
+        session.key(Key::Tab);
         assert_eq!(
             session.app.view.mindmap.editing_node,
             session.app.selected_node
