@@ -4,13 +4,19 @@ on:
   pull_request:
     branches: [main]
     types: [closed]
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: github.event.pull_request.merged == true
+    if: >-
+      github.event.pull_request.merged == true ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && !github.event.deleted)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
 
       - run: rustup default stable
@@ -66,3 +72,25 @@ jobs:
           path: ${{ matrix.artifact }}
           archive: false
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: gw-*
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$GITHUB_REF_NAME" \
+            dist/gw-{macos,windows}-{arm64,x64}.zip dist/gw-linux-{arm64,x64}.tar.gz

@@ -134,6 +134,10 @@ impl NodeDrag {
         drag
     }
 
+    fn touches_edge(&self, edge: &CanvasEdge) -> bool {
+        self.positions.contains_key(&edge.from_node) || self.positions.contains_key(&edge.to_node)
+    }
+
     fn move_by(&mut self, canvas: &mut ObsidianCanvas, delta: [f32; 2], zoom: f32) -> bool {
         let zoom = f64::from(zoom);
         let mut offset = [0.0; 2];
@@ -418,6 +422,7 @@ impl App {
             let released = input.released;
             let middle_down = input.middle_down;
             let secondary = input.secondary;
+            let shift = input.shift;
             let space = input.keys.contains(&cpui::Key::Space);
             #[cfg(target_os = "macos")]
             let space = space || crate::macos::space_down(ui);
@@ -945,7 +950,12 @@ impl App {
                                             });
                                             let selected = self.view.drawing.selected_edge.as_ref()
                                                 == Some(&edge.id);
-                                            let edge_style = edge.canvas_style(&canvas_style);
+                                            let mut edge_style = edge.canvas_style(&canvas_style);
+                                            if shift && self.view.drawing.dragged_nodes.as_ref()
+                                                .is_some_and(|drag| drag.touches_edge(edge))
+                                            {
+                                                edge_style.force_straight = true;
+                                            }
                                             if selected
                                                 && edge_style.line_pattern
                                                     != MindMapLinePattern::None
@@ -953,6 +963,7 @@ impl App {
                                                 if let (Some(endpoint), Some(point)) =
                                                     (moving_endpoint.filter(|_| down), pointer)
                                                 {
+                                                    edge_style.force_straight = shift;
                                                     let world = world_point(
                                                         point, rect, self.pan, self.zoom,
                                                     );

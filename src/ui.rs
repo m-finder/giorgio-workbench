@@ -274,12 +274,18 @@ impl App {
                         .text_align(cpui::Align::Center)
                         .mt(34);
                     ui.spacer();
-                    ui.text(format!(
-                        "© Giorgio Workbench by M-finder, 2026-{}",
-                        chrono::Local::now().format("%Y"),
-                    ))
-                    .text_size(12)
-                    .muted();
+                    if let Some(url) = ui
+                        .rich_text(|text| {
+                            text.text("© Giorgio Workbench by ").muted();
+                            text.link("M-finder", "https://github.com/m-finder/giorgio-workbench");
+                            text.text(format!(", 2026-{}", chrono::Local::now().format("%Y")))
+                                .muted();
+                        })
+                        .text_size(12)
+                        .clicked_key()
+                    {
+                        markdown::open_link(url);
+                    }
                 });
             if ui.key_pressed(cpui::Key::Escape) || ui.shortcut_pressed(Shortcut::command('w')) {
                 ui.close_window();

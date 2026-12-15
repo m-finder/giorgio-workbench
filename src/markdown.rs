@@ -1625,7 +1625,7 @@ fn draw_spans(
     }
 }
 
-fn open_link(url: &str) {
+pub(crate) fn open_link(url: &str) {
     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
         let program = if cfg!(target_os = "macos") {
             "open"

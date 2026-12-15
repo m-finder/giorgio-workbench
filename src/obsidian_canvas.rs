@@ -51,6 +51,8 @@ pub struct CanvasStyle {
     pub node: CanvasNodeStyle,
     pub group: CanvasNodeStyle,
     pub line_style: MindMapLineStyle,
+    #[serde(skip)]
+    pub force_straight: bool,
     pub line_pattern: MindMapLinePattern,
     pub line_width: MindMapLineWidth,
     pub line_end: MindMapLineEnd,
@@ -67,6 +69,7 @@ impl Default for CanvasStyle {
             node: CanvasNodeStyle::default(),
             group: CanvasNodeStyle::default(),
             line_style: MindMapLineStyle::default(),
+            force_straight: false,
             line_pattern: MindMapLinePattern::default(),
             line_width: MindMapLineWidth::default(),
             line_end: MindMapLineEnd::Arrow,
@@ -313,6 +316,9 @@ pub fn canvas_connection_points(
     let (end, end_normal) = canvas_endpoint(to);
     if start == end {
         return vec![start];
+    }
+    if style.force_straight {
+        return vec![start, end];
     }
     let facing = match (from.1, to.1) {
         ("right", "left") => end.0 > start.0,
