@@ -1,0 +1,42 @@
+[package]
+name = "giorgio-workbench"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "gw"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+cpui = "=0.2.1"
+pulldown-cmark = "0.12"
+unicode-segmentation = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+resvg = { version = "0.44", default-features = false, features = ["text", "system-fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+percent-encoding = "2"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "block2", "NSApplication", "NSCursor", "NSImage", "NSOpenPanel", "NSPanel", "NSResponder",
+    "NSSavePanel", "NSView", "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true

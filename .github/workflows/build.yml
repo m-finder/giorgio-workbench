@@ -1,0 +1,68 @@
+name: Build desktop apps
+
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.pull_request.merged == true
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            artifact: gw-macos-arm64.zip
+          - os: macos-26-intel
+            artifact: gw-macos-x64.zip
+          - os: windows-11-arm
+            artifact: gw-windows-arm64.zip
+          - os: windows-latest
+            artifact: gw-windows-x64.zip
+          - os: ubuntu-24.04-arm
+            artifact: gw-linux-arm64.tar.gz
+          - os: ubuntu-24.04
+            artifact: gw-linux-x64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - run: rustup default stable
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libwayland-dev libx11-dev libxkbcommon-dev
+
+      - name: Build macOS app
+        if: runner.os == 'macOS'
+        run: |
+          bash scripts/build-macos.sh
+          ditto -c -k --keepParent target/release/gw.app ${{ matrix.artifact }}
+
+      - name: Build Windows or Linux binary
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked --bin gw
+
+      - name: Package Windows app
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path target/release/gw.exe -DestinationPath ${{ matrix.artifact }}
+
+      - name: Package Linux app
+        if: runner.os == 'Linux'
+        run: tar -czf ${{ matrix.artifact }} -C target/release gw
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.artifact }}
+          archive: false
+          if-no-files-found: error
