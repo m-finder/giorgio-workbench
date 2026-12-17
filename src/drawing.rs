@@ -3,7 +3,6 @@ use cpui::{Color, CursorIcon, Font, IconName, Painter, Rect, Response, Sizing, U
 use giorgio_workbench::mindmap_render::parse_map_color;
 use giorgio_workbench::mindmap_theme::MindMapStyle;
 use giorgio_workbench::model::{MindNodeTextAlign, MindNodeTextStyle};
-pub(crate) use giorgio_workbench::obsidian_canvas::visible_segment;
 use giorgio_workbench::obsidian_canvas::{
     canvas_connection_points, paint_canvas_connection as canvas_connection,
     paint_canvas_edge_connection, paint_canvas_group, paint_canvas_node, paint_canvas_strokes,
@@ -291,6 +290,19 @@ impl App {
     pub(crate) fn canvas(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let canvas_style = self.document.canvas_style.clone();
+        let editing_node = self.view.drawing.editing_node.clone();
+        let selected_cards: BTreeSet<_> = self
+            .document
+            .obsidian_canvas
+            .iter()
+            .flat_map(|canvas| &canvas.nodes)
+            .filter(|node| {
+                node.node_type == "text"
+                    && (self.selected_nodes.contains(&node.id)
+                        || self.selected_node.as_ref() == Some(&node.id))
+            })
+            .map(|node| node.id.clone())
+            .collect();
         let fonts: BTreeMap<_, _> = self
             .document
             .obsidian_canvas
@@ -320,6 +332,7 @@ impl App {
             let mut insert = None;
             let mut delete_item = None;
             let mut delete_selected = false;
+            let mut unify_card_sizes = false;
             crate::ui::module_toolbar(ui, |ui| {
                 self.document_actions(ui);
                 crate::ui::toolbar_group(ui, |ui| {
@@ -385,6 +398,19 @@ impl App {
                         ui.request_repaint();
                     }
                     if ui
+                        .button("统一选中卡片大小")
+                        .icon(IconName::Copy)
+                        .icon_only()
+                        .tooltip("统一选中卡片大小")
+                        .ghost()
+                        .disabled(selected_cards.len() < 2)
+                        .clicked()
+                    {
+                        self.view.drawing.stop_editing();
+                        ui.clear_focus();
+                        unify_card_sizes = true;
+                    }
+                    if ui
                         .button("适应画布")
                         .icon(IconName::Expand)
                         .icon_only()
@@ -434,6 +460,7 @@ impl App {
                 ui.stack().fill().overflow_hidden().children(|ui| {
                     let mut connection_handle_hovered = false;
                     let mut endpoint_hovered = None;
+                    let dragged_insert = ui.drag_payload::<CanvasInsert>().copied();
                     let response =
                         ui.canvas(Sizing::FILL, Sizing::FILL)
                             .rounded(theme.radius_lg)
@@ -454,25 +481,14 @@ impl App {
                                             .filter(|node| node.node_type == "text")
                                         {
                                             let (font, _, line_advance) = text_metrics(node, 1.0);
-                                            let text = node.text.as_deref().unwrap_or_default();
-                                            let width = text
-                                                .split('\n')
-                                                .map(|line| p.measure(font, line) + 16.0)
-                                                .fold(112.0, f32::max)
-                                                .min(176.0);
-                                            let height =
-                                                (canvas_text_lines(text, width - 16.0, |line| {
-                                                    p.measure(font, line)
-                                                })
-                                                .len()
-                                                    as f32
-                                                    * line_advance
-                                                    + 8.0)
-                                                    .max(28.0);
-                                            changed |= node.width != width as f64
-                                                || node.height != height as f64;
-                                            node.width = width as f64;
-                                            node.height = height as f64;
+                                            let [width, height] = canvas_text_card_size(
+                                                node.text.as_deref().unwrap_or_default(),
+                                                line_advance,
+                                                |line| p.measure(font, line),
+                                            );
+                                            changed |= node.width != width || node.height != height;
+                                            node.width = width;
+                                            node.height = height;
                                         }
                                     }
                                 }
@@ -1143,6 +1159,32 @@ impl App {
                                         }));
                                     }
                                 }
+                                if let Some((x, y)) = pointer.filter(|_| {
+                                    down
+                                        && response.hovered()
+                                        && matches!(dragged_insert, Some(CanvasInsert::Text))
+                                }) {
+                                    let preview = CanvasNode {
+                                        node_type: "text".into(),
+                                        width: 112.0,
+                                        height: 28.0,
+                                        ..CanvasNode::default()
+                                    };
+                                    let rect = Rect::new(
+                                        x - rect.x - 56.0 * self.zoom,
+                                        y - rect.y - 14.0 * self.zoom,
+                                        112.0 * self.zoom,
+                                        28.0 * self.zoom,
+                                    );
+                                    paint_canvas_node(
+                                        p,
+                                        &preview.styled_node(&canvas_style),
+                                        rect,
+                                        self.zoom,
+                                        true,
+                                        preview.appearance(&canvas_style, theme),
+                                    );
+                                }
                                 if let (Some((from_id, from_side)), Some(point)) =
                                     (&self.view.drawing.connecting, pointer)
                                 {
@@ -1260,13 +1302,9 @@ impl App {
                         );
                         changed = true;
                     }
-                    if let Some(item) = ui.drag_payload::<CanvasInsert>() {
-                        let label = match item {
-                            CanvasInsert::Text => "卡片",
-                            CanvasInsert::Group => "分组",
-                        };
+                    if matches!(dragged_insert, Some(CanvasInsert::Group)) {
                         ui.drag_preview(|ui| {
-                            ui.text(label).text_sm();
+                            ui.text("分组").text_sm();
                         });
                     }
                     if let Some(id) = self.view.drawing.editing_node.clone() {
@@ -1426,6 +1464,10 @@ impl App {
                                             if enter && ui.input().preedit.is_empty() {
                                                 ui.clear_focus();
                                                 self.view.drawing.editing_node = None;
+                                            } else if editor.lost_focus()
+                                                && ui.input().preedit.is_empty()
+                                            {
+                                                self.view.drawing.editing_node = None;
                                             }
                                             if editor.secondary_clicked() {
                                                 self.view.drawing.end_interaction();
@@ -1487,7 +1529,9 @@ impl App {
                     {
                         delete_item = Some(item);
                     }
-                    if (self.view.drawing.selected_edge.is_some()
+                    if (self.selected_node.is_some()
+                        || !self.selected_nodes.is_empty()
+                        || self.view.drawing.selected_edge.is_some()
                         || !self.view.drawing.selected_strokes.is_empty())
                         && (ui.key_pressed_on(&response, cpui::Key::Delete)
                             || ui.key_pressed_on(&response, cpui::Key::Backspace))
@@ -1579,6 +1623,65 @@ impl App {
                     || (self.selected_nodes.is_empty() && !self.view.drawing.selected_strokes.is_empty());
                 changed |= self.drawing_style_panel(ui, pen);
             });
+            if editing_node != self.view.drawing.editing_node {
+                if let Some(node) = self.document.obsidian_canvas.as_mut().and_then(|canvas| {
+                    canvas.nodes.iter_mut().find(|node| {
+                        node.node_type == "text" && editing_node.as_ref() == Some(&node.id)
+                    })
+                }) {
+                    let (font, _, line_advance) = text_metrics(node, 1.0);
+                    let [width, height] = canvas_text_card_size(
+                        node.text.as_deref().unwrap_or_default(),
+                        line_advance,
+                        |line| ui.font_system().measure(font, line),
+                    );
+                    if node.width != width || node.height != height {
+                        node.width = width;
+                        node.height = height;
+                        changed = true;
+                        ui.request_repaint();
+                    }
+                }
+            }
+            if unify_card_sizes {
+                if let Some(canvas) = self.document.obsidian_canvas.as_mut() {
+                    let width = canvas
+                        .nodes
+                        .iter()
+                        .filter(|node| selected_cards.contains(&node.id))
+                        .map(|node| node.width)
+                        .fold(100.0, f64::max);
+                    let height = canvas
+                        .nodes
+                        .iter()
+                        .filter(|node| selected_cards.contains(&node.id))
+                        .map(|node| {
+                            let (font, _, line_advance) = text_metrics(node, self.zoom);
+                            let content_height = (canvas_text_lines(
+                                node.text.as_deref().unwrap_or_default(),
+                                (width as f32 - 16.0) * self.zoom,
+                                |line| ui.font_system().measure(font, line),
+                            )
+                            .len() as f32
+                                * line_advance
+                                / self.zoom
+                                + 8.0)
+                                .ceil() as f64;
+                            node.height.max(content_height)
+                        })
+                        .fold(28.0, f64::max);
+                    for node in canvas
+                        .nodes
+                        .iter_mut()
+                        .filter(|node| selected_cards.contains(&node.id))
+                    {
+                        changed |= node.width != width || node.height != height;
+                        node.width = width;
+                        node.height = height;
+                    }
+                    ui.request_repaint();
+                }
+            }
             if changed {
                 self.changed();
             }
@@ -2060,6 +2163,22 @@ fn canvas_text(
         }
         y += line_advance;
     }
+}
+
+fn canvas_text_card_size(
+    text: &str,
+    line_advance: f32,
+    measure: impl Fn(&str) -> f32,
+) -> [f64; 2] {
+    let width = text
+        .split('\n')
+        .map(|line| measure(line) + 16.0)
+        .fold(112.0, f32::max)
+        .min(176.0);
+    let height = (canvas_text_lines(text, width - 16.0, measure).len() as f32 * line_advance
+        + 8.0)
+        .max(28.0);
+    [width as f64, height as f64]
 }
 
 fn canvas_text_lines(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {

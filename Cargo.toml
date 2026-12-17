@@ -28,6 +28,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
 
+[build-dependencies]
+winresource = "0.1.34"
+
 [profile.dev]
 debug = "line-tables-only"
 

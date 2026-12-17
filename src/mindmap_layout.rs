@@ -1,20 +1,34 @@
 use crate::mindmap_render::{
-    connection_endpoints, node_half_height, node_half_width, paint_connection_with_end,
-    paint_line_end, patterned_line, patterned_polyline, NODE_HALF_HEIGHT, NODE_HALF_WIDTH,
+    connection_endpoints, group_bounds, group_member_ids, node_half_height, node_half_width,
+    node_min_half_size, paint_connection_with_end, summary_node,
+    paint_line_end, patterned_line, patterned_polyline, with_node_half_size,
+    NODE_HALF_HEIGHT, NODE_HALF_WIDTH,
 };
 use crate::model::{
-    Document, MindMapLayout, MindMapLineEnd, MindMapLinePattern, MindMapLineStyle, MindMapLineWidth,
-    MindNode,
+    Document, MindMapGroup, MindMapGroupKind, MindMapLayout, MindMapLineEnd, MindMapLinePattern,
+    MindMapLineStyle, MindMapLineWidth, MindNode,
 };
 use crate::obsidian_canvas::visible_segment;
 use cpui::{Color, Painter, Rect};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFAULT_LEVEL_SPACING: f32 = 180.0;
 const BRANCH_LEVEL_SPACING: f32 = 80.0;
 const TABLE_COLUMN_WIDTH: f32 = 216.0;
 const TABLE_ROW_HEIGHT: f32 = 64.0;
+
+fn table_dimensions(nodes: &[MindNode]) -> (f32, f32) {
+    nodes.iter().fold(
+        (TABLE_COLUMN_WIDTH, TABLE_ROW_HEIGHT),
+        |(width, height), node| {
+            (
+                width.max(node_half_width(node) * 2.0 + 24.0),
+                height.max(node_half_height(node) * 2.0 + 12.0),
+            )
+        },
+    )
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +90,15 @@ impl Default for MindMapLayoutOptions {
     }
 }
 
+impl MindMapLayoutOptions {
+    pub fn requires_rearrangement(self, structure: MindMapStructure) -> bool {
+        structure != MindMapStructure::Logic
+            || self.auto_balance
+            || self.compact
+            || self.align_siblings
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MindMapStructure {
@@ -125,9 +148,10 @@ impl MindMapStructure {
         matches!(self, Self::TreeTable | Self::Matrix | Self::Grid)
     }
 
-    pub fn half_size(self, node: &MindNode) -> (f32, f32) {
+    pub fn half_size(self, node: &MindNode, nodes: &[MindNode]) -> (f32, f32) {
         if self.is_table() {
-            (TABLE_COLUMN_WIDTH / 2.0, TABLE_ROW_HEIGHT / 2.0)
+            let (width, height) = table_dimensions(nodes);
+            (width / 2.0, height / 2.0)
         } else {
             (node_half_width(node), node_half_height(node))
         }
@@ -158,6 +182,15 @@ struct LayoutTree {
     children: Vec<LayoutTree>,
 }
 
+fn node_growth(node: &MindNode, axis: usize) -> f32 {
+    let minimum = node_min_half_size(node);
+    if axis == 0 {
+        (node_half_width(node) - minimum.0).max(0.0)
+    } else {
+        (node_half_height(node) - minimum.1).max(0.0)
+    }
+}
+
 impl LayoutTree {
     fn collect(
         index: usize,
@@ -185,15 +218,129 @@ impl LayoutTree {
         self.children.iter().map(Self::depth).max().unwrap_or(0) + 1
     }
 
-    fn leaves(&self) -> usize {
-        self.children.iter().map(Self::leaves).sum::<usize>().max(1)
-    }
-
     fn translate(&self, nodes: &mut [MindNode], delta: [f32; 2]) {
         nodes[self.index].pos[0] += delta[0];
         nodes[self.index].pos[1] += delta[1];
         for child in &self.children {
             child.translate(nodes, delta);
+        }
+    }
+
+    fn find(&self, index: usize) -> Option<&Self> {
+        if self.index == index {
+            Some(self)
+        } else {
+            self.children.iter().find_map(|child| child.find(index))
+        }
+    }
+
+    fn resize_contour(
+        &self,
+        nodes: &[MindNode],
+        axis: usize,
+        depth: usize,
+        previous_size: Option<(usize, (f32, f32))>,
+        contour: &mut BTreeMap<usize, (f32, f32)>,
+    ) {
+        let node = &nodes[self.index];
+        let half_size = if let Some((_, size)) = previous_size.filter(|(index, _)| *index == self.index) {
+            if axis == 0 { size.0 } else { size.1 }
+        } else if axis == 0 {
+            node_half_width(node)
+        } else {
+            node_half_height(node)
+        };
+        let start = node.pos[axis] - half_size;
+        let end = node.pos[axis] + half_size;
+        contour.entry(depth)
+            .and_modify(|bounds| {
+                bounds.0 = bounds.0.min(start);
+                bounds.1 = bounds.1.max(end);
+            })
+            .or_insert((start, end));
+        for child in &self.children {
+            child.resize_contour(nodes, axis, depth + 1, previous_size, contour);
+        }
+    }
+
+    fn resize_separation(
+        &self,
+        next: &Self,
+        nodes: &[MindNode],
+        previous: &[MindNode],
+        axis: usize,
+        previous_size: (usize, (f32, f32)),
+    ) -> f32 {
+        let mut before = BTreeMap::new();
+        let mut before_next = BTreeMap::new();
+        let mut after = BTreeMap::new();
+        let mut after_next = BTreeMap::new();
+        self.resize_contour(previous, axis, 0, Some(previous_size), &mut before);
+        next.resize_contour(previous, axis, 0, Some(previous_size), &mut before_next);
+        self.resize_contour(nodes, axis, 0, None, &mut after);
+        next.resize_contour(nodes, axis, 0, None, &mut after_next);
+        after.iter().filter_map(|(depth, bounds)| {
+            let next = after_next.get(depth)?;
+            let gap = (before_next.get(depth)?.0 - before.get(depth)?.1).min(24.0);
+            Some(bounds.1 + gap - next.0)
+        }).fold(0.0, f32::max)
+    }
+
+    fn separate_resized_branch(
+        &self,
+        nodes: &mut [MindNode],
+        previous: &[MindNode],
+        index: usize,
+        axis: usize,
+        previous_half_size: (f32, f32),
+    ) -> bool {
+        if self.index == index {
+            return true;
+        }
+        let Some(changed) = self.children.iter().position(|child| {
+            child.separate_resized_branch(nodes, previous, index, axis, previous_half_size)
+        }) else {
+            return false;
+        };
+        let direction = |child: &Self| {
+            (previous[child.index].pos[1 - axis] - previous[self.index].pos[1 - axis]).signum()
+        };
+        let side = direction(&self.children[changed]);
+        let mut siblings: Vec<_> = self.children.iter()
+            .filter(|child| direction(child) == side)
+            .collect();
+        siblings.sort_by(|a, b| previous[a.index].pos[axis].total_cmp(&previous[b.index].pos[axis]));
+        let changed = siblings.iter().position(|child| child.find(index).is_some()).unwrap();
+        for pair in siblings[changed..].windows(2) {
+            let mut delta = [0.0; 2];
+            delta[axis] = pair[0].resize_separation(
+                pair[1], nodes, previous, axis, (index, previous_half_size),
+            );
+            pair[1].translate(nodes, delta);
+        }
+        for pair in siblings[..=changed].windows(2).rev() {
+            let mut delta = [0.0; 2];
+            delta[axis] = -pair[0].resize_separation(
+                pair[1], nodes, previous, axis, (index, previous_half_size),
+            );
+            pair[0].translate(nodes, delta);
+        }
+        true
+    }
+
+    fn apply_layout_delta(
+        &self,
+        nodes: &mut [MindNode],
+        before: &[MindNode],
+        after: &[MindNode],
+        anchor: [f32; 2],
+    ) {
+        for axis in 0..2 {
+            nodes[self.index].pos[axis] +=
+                after[self.index].pos[axis] - before[self.index].pos[axis] - anchor[axis];
+        }
+        for child in &self.children {
+            child.apply_layout_delta(nodes, before, after, anchor);
         }
     }
 
@@ -206,16 +353,29 @@ impl LayoutTree {
         contour: &mut BTreeMap<usize, (f32, f32)>,
     ) {
         let coordinate = nodes[self.index].pos[axis] * direction;
+        let growth = node_growth(&nodes[self.index], axis);
         contour
             .entry(depth)
             .and_modify(|bounds| {
-                bounds.0 = bounds.0.min(coordinate);
-                bounds.1 = bounds.1.max(coordinate);
+                bounds.0 = bounds.0.min(coordinate - growth);
+                bounds.1 = bounds.1.max(coordinate + growth);
             })
-            .or_insert((coordinate, coordinate));
+            .or_insert((coordinate - growth, coordinate + growth));
         for child in &self.children {
             child.contour(nodes, axis, direction, depth + 1, contour);
         }
+    }
+
+    fn growth_bounds(&self, nodes: &[MindNode], axis: usize, direction: f32) -> (f32, f32) {
+        let coordinate = nodes[self.index].pos[axis] * direction;
+        let growth = node_growth(&nodes[self.index], axis);
+        self.children.iter().fold(
+            (coordinate - growth, coordinate + growth),
+            |bounds, child| {
+                let next = child.growth_bounds(nodes, axis, direction);
+                (bounds.0.min(next.0), bounds.1.max(next.1))
+            },
+        )
     }
 
     fn arrange_children(
@@ -267,13 +427,8 @@ impl LayoutTree {
                 .iter()
                 .map(|child| {
                     let centre = nodes[child.index].pos[axis] * direction;
-                    let (left, top, right, bottom) = child.bounds(nodes);
-                    let (start, end) = if axis == 0 {
-                        (left * direction, right * direction)
-                    } else {
-                        (top * direction, bottom * direction)
-                    };
-                    (centre, start.min(end), start.max(end))
+                    let (start, end) = child.growth_bounds(nodes, axis, direction);
+                    (centre, start, end)
                 })
                 .collect();
             let gap = bounds
@@ -305,12 +460,17 @@ impl LayoutTree {
     fn place_hierarchy(
         &self,
         nodes: &mut [MindNode],
-        depth: usize,
+        distance: f32,
         cursor: &mut f32,
         layout: MindMapLayout,
         structure: MindMapStructure,
         options: MindMapLayoutOptions,
     ) -> f32 {
+        let (column_width, row_height) = if structure.is_table() {
+            table_dimensions(nodes)
+        } else {
+            (TABLE_COLUMN_WIDTH, TABLE_ROW_HEIGHT)
+        };
         let spacing = if options.compact && structure != MindMapStructure::TreeTable {
             if layout == MindMapLayout::Down {
                 NODE_HALF_WIDTH * 2.0 + 24.0
@@ -324,16 +484,46 @@ impl LayoutTree {
                 }
                 MindMapStructure::Logic => 105.0,
                 MindMapStructure::Bracket if layout != MindMapLayout::Down => 80.0,
-                MindMapStructure::TreeTable => TABLE_ROW_HEIGHT,
+                MindMapStructure::TreeTable => row_height,
                 _ => 220.0,
             }
+        };
+        let level_spacing = if options.compact && structure != MindMapStructure::TreeTable {
+            if layout == MindMapLayout::Down {
+                NODE_HALF_HEIGHT * 2.0 + 40.0
+            } else {
+                NODE_HALF_WIDTH * 2.0 + 40.0
+            }
+        } else {
+            match structure {
+                MindMapStructure::Organisation => 108.0,
+                MindMapStructure::Tree => 92.0,
+                MindMapStructure::TreeTable => column_width,
+                _ => DEFAULT_LEVEL_SPACING,
+            }
+        };
+        let level_axis = usize::from(layout == MindMapLayout::Down);
+        let cross_axis = 1 - level_axis;
+        let next_distance = distance + level_spacing
+            + if structure == MindMapStructure::TreeTable {
+                0.0
+            } else {
+                node_growth(&nodes[self.index], level_axis)
+                    + self.children.iter()
+                        .map(|child| node_growth(&nodes[child.index], level_axis))
+                        .fold(0.0, f32::max)
+            };
+        let growth = if structure == MindMapStructure::TreeTable {
+            0.0
+        } else {
+            node_growth(&nodes[self.index], cross_axis)
         };
         let start = *cursor;
         let mut centres: Vec<_> = self
             .children
             .iter()
             .map(|child| {
-                child.place_hierarchy(nodes, depth + 1, cursor, layout, structure, options)
+                child.place_hierarchy(nodes, next_distance, cursor, layout, structure, options)
             })
             .collect();
         if structure != MindMapStructure::TreeTable
@@ -350,14 +540,11 @@ impl LayoutTree {
             *cursor = self
                 .children
                 .iter()
-                .map(|child| {
-                    let (_, _, right, bottom) = child.bounds(nodes);
-                    if axis == 0 { right } else { bottom }
-                })
+                .map(|child| child.growth_bounds(nodes, axis, 1.0).1)
                 .fold(start, f32::max)
                 + spacing;
         }
-        let cross = if let Some(&first) = centres.first() {
+        let mut cross = if let Some(&first) = centres.first() {
             let last = centres.last().copied().unwrap_or(first);
             if structure == MindMapStructure::TreeTable {
                 (start + *cursor - spacing) / 2.0
@@ -367,24 +554,22 @@ impl LayoutTree {
                 (first + last) / 2.0
             }
         } else {
-            *cursor += spacing;
-            start
+            *cursor += spacing + growth * 2.0;
+            start + growth
         };
-        let distance = depth as f32
-            * if options.compact && structure != MindMapStructure::TreeTable {
-                if layout == MindMapLayout::Down {
-                    NODE_HALF_HEIGHT * 2.0 + 40.0
-                } else {
-                    NODE_HALF_WIDTH * 2.0 + 40.0
+        if !centres.is_empty() && growth > 0.0 {
+            let shift = (start + growth - cross).max(0.0);
+            if shift > 0.0 {
+                let mut delta = [0.0; 2];
+                delta[cross_axis] = shift;
+                for child in &self.children {
+                    child.translate(nodes, delta);
                 }
-            } else {
-                match structure {
-                    MindMapStructure::Organisation => 108.0,
-                    MindMapStructure::Tree => 92.0,
-                    MindMapStructure::TreeTable => TABLE_COLUMN_WIDTH,
-                    _ => DEFAULT_LEVEL_SPACING,
-                }
-            };
+                cross += shift;
+                *cursor += shift;
+            }
+            *cursor = (*cursor).max(cross + spacing + growth);
+        }
         nodes[self.index].pos = match layout {
             MindMapLayout::Down => [cross, distance],
             MindMapLayout::Right => [distance, cross],
@@ -397,7 +582,7 @@ impl LayoutTree {
         &self,
         nodes: &mut [MindNode],
         cursor: &mut f32,
-        depth: usize,
+        distance: f32,
         baseline: f32,
         direction: (f32, f32),
         options: MindMapLayoutOptions,
@@ -407,11 +592,22 @@ impl LayoutTree {
         } else {
             220.0
         };
+        let next_distance = distance
+            + if options.compact {
+                NODE_HALF_HEIGHT * 2.0 + 24.0
+            } else {
+                BRANCH_LEVEL_SPACING
+            }
+            + node_growth(&nodes[self.index], 1)
+            + self.children.iter()
+                .map(|child| node_growth(&nodes[child.index], 1))
+                .fold(0.0, f32::max);
+        let growth = node_growth(&nodes[self.index], 0);
         let first = *cursor;
         let mut centres: Vec<_> = self
             .children
             .iter()
-            .map(|child| child.place_branch(nodes, cursor, depth + 1, baseline, direction, options))
+            .map(|child| child.place_branch(nodes, cursor, next_distance, baseline, direction, options))
             .collect();
         if (options.compact || options.align_siblings) && !self.children.is_empty() {
             self.arrange_children(nodes, 0, direction.0, spacing, options);
@@ -423,39 +619,41 @@ impl LayoutTree {
             *cursor = self
                 .children
                 .iter()
-                .map(|child| {
-                    let (left, _, right, _) = child.bounds(nodes);
-                    (left * direction.0).max(right * direction.0)
-                })
+                .map(|child| child.growth_bounds(nodes, 0, direction.0).1)
                 .fold(first, f32::max)
                 + spacing;
         }
-        let x = if let Some(&first) = centres.first() {
+        let mut x = if let Some(&first) = centres.first() {
             if options.auto_balance {
                 (first + centres.last().copied().unwrap_or(first)) / 2.0
             } else {
                 first
             }
         } else {
-            *cursor += spacing;
-            first
+            *cursor += spacing + growth * 2.0;
+            first + growth
         };
+        if !centres.is_empty() && growth > 0.0 {
+            let shift = (first + growth - x).max(0.0);
+            if shift > 0.0 {
+                for child in &self.children {
+                    child.translate(nodes, [shift * direction.0, 0.0]);
+                }
+                x += shift;
+                *cursor += shift;
+            }
+            *cursor = (*cursor).max(x + spacing + growth);
+        }
         nodes[self.index].pos = [
             x * direction.0,
-            baseline
-                + direction.1
-                    * if options.compact {
-                        24.0 + depth as f32 * (NODE_HALF_HEIGHT * 2.0 + 24.0)
-                    } else {
-                        30.0 + depth as f32 * BRANCH_LEVEL_SPACING
-                    },
+            baseline + direction.1 * distance,
         ];
         x
     }
 
     fn place_column(&self, nodes: &mut [MindNode], x: f32, row: &mut f32) {
         nodes[self.index].pos = [x, *row];
-        *row += TABLE_ROW_HEIGHT;
+        *row += table_dimensions(nodes).1;
         for child in &self.children {
             child.place_column(nodes, x, row);
         }
@@ -481,23 +679,24 @@ impl LayoutTree {
         leftward: bool,
         cells: &mut Vec<(Rect, bool)>,
     ) {
+        let (column_width, row_height) = table_dimensions(nodes);
         let [x, _] = nodes[self.index].pos;
         let (_, top, _, bottom) = self.bounds(nodes);
         let (left, right) = if self.children.is_empty() {
             if leftward {
-                (far_edge, x + TABLE_COLUMN_WIDTH / 2.0)
+                (far_edge, x + column_width / 2.0)
             } else {
-                (x - TABLE_COLUMN_WIDTH / 2.0, far_edge)
+                (x - column_width / 2.0, far_edge)
             }
         } else {
-            (x - TABLE_COLUMN_WIDTH / 2.0, x + TABLE_COLUMN_WIDTH / 2.0)
+            (x - column_width / 2.0, x + column_width / 2.0)
         };
         cells.push((
             Rect::new(
                 left,
-                top - TABLE_ROW_HEIGHT / 2.0,
-                (right - left).max(TABLE_COLUMN_WIDTH),
-                bottom - top + TABLE_ROW_HEIGHT,
+                top - row_height / 2.0,
+                (right - left).max(column_width),
+                bottom - top + row_height,
             ),
             !self.children.is_empty(),
         ));
@@ -535,12 +734,258 @@ pub fn arrange_mindmap(nodes: &mut [MindNode], layout: MindMapLayout, structure:
     arrange_mindmap_with_options(nodes, layout, structure, MindMapLayoutOptions::default());
 }
 
+fn summary_branch_ids(nodes: &[MindNode], groups: &[MindMapGroup]) -> BTreeSet<String> {
+    let mut ids: BTreeSet<_> = groups.iter()
+        .filter(|group| group.kind == MindMapGroupKind::Summary)
+        .map(|group| group.id.clone())
+        .collect();
+    loop {
+        let count = ids.len();
+        for node in nodes {
+            if node.parent.as_ref().is_some_and(|parent| ids.contains(parent)) {
+                ids.insert(node.id.clone());
+            }
+        }
+        if ids.len() == count {
+            return ids;
+        }
+    }
+}
+
+pub fn arrange_mindmap_with_groups(
+    nodes: &mut [MindNode],
+    groups: &[MindMapGroup],
+    layout: MindMapLayout,
+    structure: MindMapStructure,
+    options: MindMapLayoutOptions,
+) {
+    let summary_ids = summary_branch_ids(nodes, groups);
+    if summary_ids.is_empty() {
+        arrange_mindmap_with_options(nodes, layout, structure, options);
+        return;
+    }
+    let mut main: Vec<_> = nodes.iter()
+        .filter(|node| !summary_ids.contains(&node.id))
+        .cloned()
+        .collect();
+    arrange_mindmap_with_options(&mut main, layout, structure, options);
+    for arranged in main {
+        if let Some(node) = nodes.iter_mut().find(|node| node.id == arranged.id) {
+            node.pos = arranged.pos;
+        }
+    }
+    arrange_summary_branches(nodes, groups, layout, options);
+}
+
+pub fn arrange_summary_branches(
+    nodes: &mut [MindNode],
+    groups: &[MindMapGroup],
+    layout: MindMapLayout,
+    options: MindMapLayoutOptions,
+) {
+    let mut pending: Vec<_> = groups.iter()
+        .filter(|group| group.kind == MindMapGroupKind::Summary)
+        .collect();
+    let mut placed = BTreeSet::new();
+    while !pending.is_empty() {
+        let Some(index) = pending.iter().position(|group| {
+            let mut ancestors: BTreeSet<_> = group.node_ids.iter().cloned().collect();
+            loop {
+                let count = ancestors.len();
+                for node in nodes.iter() {
+                    if ancestors.contains(&node.id) {
+                        if let Some(parent) = &node.parent {
+                            ancestors.insert(parent.clone());
+                        }
+                    }
+                }
+                if ancestors.len() == count {
+                    break;
+                }
+            }
+            !pending.iter().any(|other| {
+                other.id != group.id && ancestors.contains(&other.id)
+                    && !placed.contains(&other.id)
+            })
+        }) else {
+            break;
+        };
+        let group = pending.remove(index);
+        placed.insert(group.id.clone());
+        let Some(anchor) = summary_node(group, nodes, layout) else {
+            continue;
+        };
+        let mut ids = BTreeSet::from([group.id.clone()]);
+        loop {
+            let count = ids.len();
+            for node in nodes.iter() {
+                if node.parent.as_ref().is_some_and(|parent| ids.contains(parent)) {
+                    ids.insert(node.id.clone());
+                }
+            }
+            if ids.len() == count {
+                break;
+            }
+        }
+        let mut branch = vec![MindNode { parent: None, ..anchor.clone() }];
+        branch.extend(nodes.iter().filter(|node| ids.contains(&node.id)).cloned());
+        with_node_half_size(&branch[0].clone(), (70.0, 20.0), || {
+            arrange_mindmap_with_options(
+                &mut branch, layout, MindMapStructure::Logic,
+                MindMapLayoutOptions { flexible_floating: false, ..options },
+            );
+        });
+        let delta = [anchor.pos[0] - branch[0].pos[0], anchor.pos[1] - branch[0].pos[1]];
+        for arranged in branch.into_iter().skip(1) {
+            if let Some(node) = nodes.iter_mut().find(|node| node.id == arranged.id) {
+                node.pos = [arranged.pos[0] + delta[0], arranged.pos[1] + delta[1]];
+            }
+        }
+        let mut protected = group_member_ids(group, nodes);
+        protected.extend(ids.iter().cloned());
+        loop {
+            let count = protected.len();
+            for node in nodes.iter() {
+                if protected.contains(&node.id) {
+                    if let Some(parent) = &node.parent {
+                        protected.insert(parent.clone());
+                    }
+                }
+            }
+            if count == protected.len() {
+                break;
+            }
+        }
+        let mut occupied: Vec<_> = nodes.iter().filter(|node| ids.contains(&node.id))
+            .map(|node| Rect::new(
+                node.pos[0] - node_half_width(node), node.pos[1] - node_half_height(node),
+                node_half_width(node) * 2.0, node_half_height(node) * 2.0,
+            )).collect();
+        occupied.extend(group_bounds(group, nodes, layout));
+        let axis = usize::from(layout != MindMapLayout::Down);
+        let forest = layout_forest(nodes);
+        for index in 0..nodes.len() {
+            if protected.contains(&nodes[index].id) {
+                continue;
+            }
+            let Some(tree) = forest.iter().find_map(|tree| tree.find(index)) else {
+                continue;
+            };
+            if nodes.iter().enumerate().any(|(candidate, node)| {
+                protected.contains(&node.id) && tree.find(candidate).is_some()
+            }) {
+                continue;
+            }
+            let (left, top, right, bottom) = tree.bounds(nodes);
+            let bounds = Rect::new(left, top, right - left, bottom - top);
+            let conflicts: Vec<_> = occupied.iter().filter(|other| {
+                bounds.x < other.right() + 24.0 && bounds.right() > other.x - 24.0
+                    && bounds.y < other.bottom() + 24.0 && bounds.bottom() > other.y - 24.0
+            }).collect();
+            if conflicts.is_empty() {
+                continue;
+            }
+            let forward = nodes[index].pos[axis] >= anchor.pos[axis];
+            let shift = conflicts.into_iter().map(|other| {
+                match (axis, forward) {
+                    (0, true) => other.right() + 32.0 - bounds.x,
+                    (0, false) => other.x - 32.0 - bounds.right(),
+                    (_, true) => other.bottom() + 32.0 - bounds.y,
+                    (_, false) => other.y - 32.0 - bounds.bottom(),
+                }
+            }).reduce(|a, b| if forward { a.max(b) } else { a.min(b) }).unwrap_or(0.0);
+            let mut delta = [0.0; 2];
+            delta[axis] = shift;
+            tree.translate(nodes, delta);
+        }
+    }
+}
+
+pub fn resize_mindmap_node(
+    nodes: &mut [MindNode],
+    previous_node: &MindNode,
+    previous_half_size: (f32, f32),
+    layout: MindMapLayout,
+    structure: MindMapStructure,
+    options: MindMapLayoutOptions,
+) {
+    let Some(index) = nodes.iter().position(|node| node.id == previous_node.id) else {
+        return;
+    };
+    let growth = [
+        node_half_width(&nodes[index]) - previous_half_size.0,
+        node_half_height(&nodes[index]) - previous_half_size.1,
+    ];
+    let mut previous = nodes.to_vec();
+    previous[index] = previous_node.clone();
+    let forest = layout_forest(nodes);
+    if structure.is_table() {
+        let mut before = previous;
+        let mut after = nodes.to_vec();
+        with_node_half_size(previous_node, previous_half_size, || {
+            arrange_mindmap_with_options(&mut before, layout, structure, options);
+        });
+        arrange_mindmap_with_options(&mut after, layout, structure, options);
+        for tree in &forest {
+            let root = tree.index;
+            let anchor = [
+                after[root].pos[0] - before[root].pos[0],
+                after[root].pos[1] - before[root].pos[1],
+            ];
+            tree.apply_layout_delta(nodes, &before, &after, anchor);
+        }
+        return;
+    }
+    let Some(tree) = forest.iter().find(|tree| tree.find(index).is_some()) else {
+        return;
+    };
+    let resized = tree.find(index).unwrap();
+    let level_axis = match structure {
+        MindMapStructure::Organisation | MindMapStructure::Tree
+        | MindMapStructure::Timeline | MindMapStructure::Fishbone => 1,
+        _ => usize::from(layout == MindMapLayout::Down),
+    };
+    let direction = |from: usize, to: usize, axis: usize| {
+        let distance = previous[to].pos[axis] - previous[from].pos[axis];
+        if distance == 0.0 {
+            if axis == 0 && layout == MindMapLayout::Left { -1.0 } else { 1.0 }
+        } else {
+            distance.signum()
+        }
+    };
+    if let Some(parent) = previous_node.parent.as_ref()
+        .and_then(|id| previous.iter().position(|node| &node.id == id))
+    {
+        let mut delta = [0.0; 2];
+        delta[level_axis] = growth[level_axis] * direction(parent, index, level_axis);
+        resized.translate(nodes, delta);
+        for child in &resized.children {
+            child.translate(nodes, delta);
+        }
+    } else {
+        for child in &resized.children {
+            let mut delta = [0.0; 2];
+            delta[level_axis] = growth[level_axis] * direction(index, child.index, level_axis);
+            if matches!(structure, MindMapStructure::Timeline | MindMapStructure::Fishbone) {
+                delta[0] = growth[0] * direction(index, child.index, 0);
+            }
+            child.translate(nodes, delta);
+        }
+    }
+    tree.separate_resized_branch(nodes, &previous, index, 1 - level_axis, previous_half_size);
+}
+
 pub fn arrange_mindmap_with_options(
     nodes: &mut [MindNode],
     layout: MindMapLayout,
     structure: MindMapStructure,
     options: MindMapLayoutOptions,
 ) {
+    let (column_width, row_height) = if structure.is_table() {
+        table_dimensions(nodes)
+    } else {
+        (TABLE_COLUMN_WIDTH, TABLE_ROW_HEIGHT)
+    };
     let mut forest = layout_forest(nodes);
     let floating_positions: Vec<_> = forest
         .iter()
@@ -565,7 +1010,7 @@ pub fn arrange_mindmap_with_options(
                     };
                     let mut row = 0.0;
                     let centre = side.place_hierarchy(
-                        nodes, 0, &mut row, direction, MindMapStructure::Logic, options,
+                        nodes, 0.0, &mut row, direction, MindMapStructure::Logic, options,
                     );
                     side.translate(nodes, [0.0, -centre]);
                     tree.children.extend(side.children);
@@ -594,7 +1039,7 @@ pub fn arrange_mindmap_with_options(
                 if cursor > 0.0 {
                     cursor += 100.0;
                 }
-                tree.place_hierarchy(nodes, 0, &mut cursor, direction, structure, options);
+                tree.place_hierarchy(nodes, 0.0, &mut cursor, direction, structure, options);
             }
         }
         MindMapStructure::Timeline | MindMapStructure::Fishbone => {
@@ -609,20 +1054,25 @@ pub fn arrange_mindmap_with_options(
                 };
             for tree in &forest {
                 nodes[tree.index].pos = [0.0, cursor];
-                let mut column = 260.0;
+                let mut column = 260.0 + node_growth(&nodes[tree.index], 0);
                 for (index, child) in tree.children.iter().enumerate() {
                     let mut branch_cursor = column;
+                    let distance = if options.compact {
+                        24.0 + NODE_HALF_HEIGHT * 2.0 + 24.0
+                    } else {
+                        30.0 + BRANCH_LEVEL_SPACING
+                    } + node_growth(&nodes[tree.index], 1)
+                        + node_growth(&nodes[child.index], 1);
                     child.place_branch(
                         nodes,
                         &mut branch_cursor,
-                        1,
+                        distance,
                         cursor,
                         (direction, if index % 2 == 0 { -1.0 } else { 1.0 }),
                         options,
                     );
                     column = if options.compact || options.align_siblings {
-                        let (left, _, right, _) = child.bounds(nodes);
-                        (left * direction).max(right * direction)
+                        child.growth_bounds(nodes, 0, direction).1
                             + if options.compact {
                                 NODE_HALF_WIDTH * 2.0 + 24.0
                             } else {
@@ -630,7 +1080,7 @@ pub fn arrange_mindmap_with_options(
                             }
                             + 80.0
                     } else {
-                        column + child.leaves() as f32 * 220.0 + 80.0
+                        branch_cursor + 80.0
                     };
                 }
                 if options.align_siblings {
@@ -646,7 +1096,8 @@ pub fn arrange_mindmap_with_options(
                         options,
                     );
                 }
-                cursor += height * 2.0 + 100.0;
+                let (top, bottom) = tree.growth_bounds(nodes, 1, 1.0);
+                cursor += (height * 2.0).max(bottom - top) + 100.0;
             }
         }
         MindMapStructure::Grid => {
@@ -657,12 +1108,12 @@ pub fn arrange_mindmap_with_options(
             };
             for tree in &forest {
                 nodes[tree.index].pos = [0.0, cursor];
-                cursor += TABLE_ROW_HEIGHT;
-                let half_span = tree.depth().saturating_sub(2) as f32 * TABLE_COLUMN_WIDTH / 2.0;
+                cursor += row_height;
+                let half_span = tree.depth().saturating_sub(2) as f32 * column_width / 2.0;
                 let x = if direction == MindMapLayout::Left { half_span } else { -half_span };
                 for child in &tree.children {
                     child.place_hierarchy(
-                        nodes, 0, &mut cursor, direction, MindMapStructure::TreeTable, options,
+                        nodes, 0.0, &mut cursor, direction, MindMapStructure::TreeTable, options,
                     );
                     child.translate(nodes, [x, 0.0]);
                 }
@@ -677,16 +1128,16 @@ pub fn arrange_mindmap_with_options(
             };
             for tree in &forest {
                 nodes[tree.index].pos = [
-                    tree.children.len().saturating_sub(1) as f32 * TABLE_COLUMN_WIDTH / 2.0
+                    tree.children.len().saturating_sub(1) as f32 * column_width / 2.0
                         * direction,
                     cursor,
                 ];
-                let mut bottom = cursor + TABLE_ROW_HEIGHT;
+                let mut bottom = cursor + row_height;
                 for (index, child) in tree.children.iter().enumerate() {
-                    let mut row = cursor + TABLE_ROW_HEIGHT;
+                    let mut row = cursor + row_height;
                     child.place_column(
                         nodes,
-                        index as f32 * TABLE_COLUMN_WIDTH * direction,
+                        index as f32 * column_width * direction,
                         &mut row,
                     );
                     bottom = bottom.max(row);
@@ -719,10 +1170,11 @@ fn structure_cells(
     if !structure.is_table() {
         return cells;
     }
+    let (column_width, row_height) = table_dimensions(nodes);
     for tree in layout_forest(nodes) {
         let (left, top, right, bottom) = tree.bounds(nodes);
-        let left = left - TABLE_COLUMN_WIDTH / 2.0;
-        let right = right + TABLE_COLUMN_WIDTH / 2.0;
+        let left = left - column_width / 2.0;
+        let right = right + column_width / 2.0;
         match structure {
             MindMapStructure::TreeTable | MindMapStructure::Grid => {
                 let leftward = layout == MindMapLayout::Left;
@@ -737,13 +1189,13 @@ fn structure_cells(
                 }
             }
             MindMapStructure::Matrix => {
-                let header_bottom = top + TABLE_ROW_HEIGHT / 2.0;
+                let header_bottom = top + row_height / 2.0;
                 cells.push((
                     Rect::new(
                         left,
-                        top - TABLE_ROW_HEIGHT / 2.0,
+                        top - row_height / 2.0,
                         right - left,
-                        TABLE_ROW_HEIGHT,
+                        row_height,
                     ),
                     true,
                 ));
@@ -751,19 +1203,19 @@ fn structure_cells(
                     continue;
                 }
                 for child in &tree.children {
-                    let x = nodes[child.index].pos[0] - TABLE_COLUMN_WIDTH / 2.0;
+                    let x = nodes[child.index].pos[0] - column_width / 2.0;
                     let mut y = header_bottom;
-                    while y < bottom + TABLE_ROW_HEIGHT / 2.0 - f32::EPSILON {
+                    while y < bottom + row_height / 2.0 - f32::EPSILON {
                         cells.push((
                             Rect::new(
                                 x,
                                 y,
-                                TABLE_COLUMN_WIDTH,
-                                TABLE_ROW_HEIGHT.min(bottom + TABLE_ROW_HEIGHT / 2.0 - y),
+                                column_width,
+                                row_height.min(bottom + row_height / 2.0 - y),
                             ),
                             y == header_bottom,
                         ));
-                        y += TABLE_ROW_HEIGHT;
+                        y += row_height;
                     }
                 }
             }
@@ -788,6 +1240,7 @@ pub fn paint_structure_grid(
     }
     let width = zoom.max(0.75);
     let shade = color.mix(painter.theme().foreground, 0.4);
+    let row_height = table_dimensions(nodes).1;
     for (world, header) in structure_cells(nodes, layout, structure) {
         let rect = Rect::new(
             origin.0 + world.x * zoom,
@@ -796,7 +1249,7 @@ pub fn paint_structure_grid(
             world.h * zoom,
         );
         if table_style == MindMapTableStyle::Bands {
-            let alternate = (world.y / TABLE_ROW_HEIGHT).floor().rem_euclid(2.0) == 0.0;
+            let alternate = (world.y / row_height).floor().rem_euclid(2.0) == 0.0;
             painter.rounded(rect, 0.0, shade.alpha(if alternate { 0.16 } else { 0.04 }));
             continue;
         }
@@ -932,9 +1385,22 @@ pub fn paint_mindmap_connections(
         .iter()
         .map(|node| (node.id.as_str(), node))
         .collect();
+    let summaries: BTreeMap<_, _> = document.mind_groups.iter()
+        .filter_map(|group| summary_node(group, &document.mind_nodes, document.mind_layout))
+        .map(|node| (node.id.clone(), node))
+        .collect();
     let mut branches = BTreeMap::new();
     for child in &document.mind_nodes {
         let Some(&parent) = child.parent.as_deref().and_then(|id| nodes.get(id)) else {
+            if let Some(parent) = child.parent.as_ref().and_then(|id| summaries.get(id)) {
+                with_node_half_size(parent, (70.0, 20.0), || {
+                    paint_structure_connection_with_end(
+                        painter, (parent, child), origin, zoom, document.mind_layout,
+                        MindMapStructure::Logic, document.mind_line_style, pattern, width,
+                        document.mind_connection_color(child, theme), document.mind_line_end,
+                    );
+                });
+            }
             continue;
         };
         let visible = visible_segment(center(parent), center(child), w, h);

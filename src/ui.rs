@@ -5583,12 +5583,6 @@ mod tests {
         ];
         session.frame();
         session.frame();
-        for (_, node) in session.context.accessibility().nodes {
-            if node.value().is_some() || node.label().is_some_and(|label| label == "复制栏目内容")
-            {
-                println!("{:?} {:?} {:?}", node.label(), node.value(), node.bounds());
-            }
-        }
         let document = session.app.document.clone();
         for (index, expected) in [
             "第一项 补充说明\n第二项 更多说明 最后说明",

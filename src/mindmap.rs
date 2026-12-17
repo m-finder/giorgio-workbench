@@ -3,16 +3,18 @@ use crate::style_color::{format_color, style_color};
 use crate::*;
 use cpui::{Color, CursorIcon, IconName, Key, Rect, Sizing, Ui};
 use giorgio_workbench::mindmap_layout::{
-    arrange_mindmap_with_options, paint_mindmap_connections, paint_structure_connection_with_end,
-    paint_structure_grid, MindMapLayoutOptions, MindMapStructure, MindMapTableStyle,
+    arrange_mindmap_with_groups, arrange_mindmap_with_options, arrange_summary_branches,
+    paint_mindmap_connections, paint_structure_connection_with_end,
+    paint_structure_grid, resize_mindmap_node, MindMapLayoutOptions, MindMapStructure, MindMapTableStyle,
     DEFAULT_LEVEL_SPACING,
 };
 use giorgio_workbench::mindmap_render::{
-    group_hit_test, group_label_bounds, node_font,
-    node_half_height, node_half_width, paint_branch_shape, paint_group, paint_line_end,
+    group_hit_test, group_label_bounds, node_font, summary_node,
+    node_half_height, node_half_width, node_text_line_count, paint_branch_shape, paint_group, paint_line_end,
     paint_node_border, paint_node_with_style, paint_relation, paint_relation_line,
     paint_relation_path, paint_shape_preview, relation_handle_position, relation_hit_test,
-    relation_label_bounds, relation_path, NODE_HALF_HEIGHT, NODE_HALF_WIDTH,
+    relation_label_bounds, relation_path, set_node_editor_height, set_node_layout_style,
+    NODE_HALF_HEIGHT, NODE_HALF_WIDTH,
 };
 use giorgio_workbench::mindmap_theme::{MindMapPalette, MindMapStyle};
 use giorgio_workbench::model::{
@@ -647,8 +649,9 @@ impl MapPreset {
         document.mind_line_width = self.width;
         document.mind_line_end = self.end;
         document.mind_table_style = self.table_style;
-        arrange_mindmap_with_options(
+        arrange_mindmap_with_groups(
             &mut document.mind_nodes,
+            &document.mind_groups,
             self.layout,
             self.structure,
             self.options,
@@ -817,6 +820,7 @@ fn paint_preset_preview(p: &mut cpui::Painter<'_>, preset: MapPreset, w: f32, h:
         .map(|(index, parent)| MindNode {
             id: index.to_string(),
             parent: parent.map(|id| id.to_string()),
+            shape: Some(MindMapStyle::Rounded),
             ..MindNode::default()
         })
         .collect();
@@ -824,7 +828,7 @@ fn paint_preset_preview(p: &mut cpui::Painter<'_>, preset: MapPreset, w: f32, h:
     let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
     let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     for node in &nodes {
-        let (half_width, half_height) = structure.half_size(node);
+        let (half_width, half_height) = structure.half_size(node, &nodes);
         let [x, y] = node.pos;
         min_x = min_x.min(x - half_width);
         max_x = max_x.max(x + half_width);
@@ -907,6 +911,8 @@ pub(crate) struct MindMapState {
     drag_alignment: [Option<f32>; 2],
     selection_start: Option<[f32; 2]>,
     editing_node: Option<String>,
+    node_editor: Option<cpui::Response>,
+    node_editor_layout: Option<(String, String, cpui::Font, f32)>,
     editing_annotation: Option<String>,
     context_node: Option<String>,
     selected_group: Option<String>,
@@ -914,7 +920,7 @@ pub(crate) struct MindMapState {
     relation_from: Option<String>,
     relation_dragging: bool,
     focus_editor: bool,
-    editing_text: bool,
+    select_new_node_text: bool,
     panning: bool,
     moved: bool,
     classic_palette: bool,
@@ -927,9 +933,11 @@ pub(crate) struct MindMapState {
 impl MindMapState {
     pub(crate) fn stop_editing(&mut self) {
         self.editing_node = None;
+        self.node_editor = None;
+        self.node_editor_layout = None;
         self.editing_annotation = None;
         self.focus_editor = false;
-        self.editing_text = false;
+        self.select_new_node_text = false;
     }
 
     fn reset(&mut self) {
@@ -957,6 +965,7 @@ impl App {
     }
 
     pub(crate) fn mindmap(&mut self, ui: &mut Ui<'_>) {
+        set_node_layout_style(self.document.mind_style);
         if !self.view.mindmap.selection_initialized {
             if self.selected_node.is_none() {
                 if let Some(root) = self
@@ -1081,16 +1090,28 @@ impl App {
                     }
                 });
                 crate::ui::toolbar_group(ui, |ui| {
+                    let child_parent = match selected_group.as_ref() {
+                        Some(group_id) => self
+                            .document
+                            .mind_groups
+                            .iter()
+                            .find(|group| {
+                                group.id == *group_id
+                                    && group.kind == MindMapGroupKind::Summary
+                            })
+                            .map(|group| group.id.clone()),
+                        None => self.selected_node.clone(),
+                    };
                     if ui
                         .button("子节点")
                         .icon(IconName::GitBranch)
                         .icon_only()
                         .ghost()
                         .tooltip("添加子节点")
-                        .disabled(self.selected_node.is_none())
+                        .disabled(child_parent.is_none())
                         .clicked()
                     {
-                        self.add_node(self.selected_node.clone());
+                        self.add_node(child_parent);
                     }
                     if ui
                         .button("根节点")
@@ -1209,6 +1230,52 @@ impl App {
                     let space = input.keys.contains(&Key::Space);
                     #[cfg(target_os = "macos")]
                     let space = space || crate::macos::space_down(ui);
+                    let editor_key = self.view.mindmap.node_editor.as_ref()
+                        .filter(|_| {
+                            self.view.mindmap.editing_node.is_some()
+                                && self.view.mindmap.editing_annotation.is_none()
+                                && ui.input().preedit.is_empty()
+                        })
+                        .and_then(|editor| {
+                            [Key::Enter, Key::Tab].into_iter()
+                                .find(|&key| ui.key_pressed_on(editor, key))
+                        });
+                    if let Some(key) = editor_key {
+                        ui.take_key(key);
+                    }
+                    if let (Some(id), Some(editor), Some((previous_id, text, font, zoom))) = (
+                        self.view.mindmap.editing_node.as_ref(),
+                        self.view.mindmap.node_editor.as_ref(),
+                        self.view.mindmap.node_editor_layout.as_ref(),
+                    ) {
+                        if let Some(node) = self.document.mind_nodes.iter().find(|node| {
+                            &node.id == id && id == previous_id && &node.text == text
+                                && node_font(node, self.zoom) == *font && self.zoom == *zoom
+                        }) {
+                            if let Some(metrics) = ui.scroll_metrics(editor) {
+                                let previous_node = node.clone();
+                                let previous_size = (node_half_width(node), node_half_height(node));
+                                let editor_layout_changed = set_node_editor_height(
+                                    node, (metrics.extent + 2.0) / self.zoom,
+                                );
+                                if editor_layout_changed {
+                                    if layout_options
+                                        .requires_rearrangement(self.document.mind_structure)
+                                    {
+                                        resize_mindmap_node(
+                                            &mut self.document.mind_nodes,
+                                            &previous_node,
+                                            previous_size,
+                                            self.document.mind_layout,
+                                            self.document.mind_structure,
+                                            layout_options,
+                                        );
+                                    }
+                                    ui.request_repaint();
+                                }
+                            }
+                        }
+                    }
                     let mut moved = false;
                     let mut editor_rect = None;
                     let response = ui
@@ -1351,7 +1418,6 @@ impl App {
                                     self.view.mindmap.editing_node = None;
                                     self.view.mindmap.focus_editor = false;
                                 }
-                                self.view.mindmap.editing_text = false;
                             }
                             if response.double_clicked()
                                 && !self.view.mindmap.panning
@@ -1580,8 +1646,9 @@ impl App {
                                                 }
                                             }
                                         } else {
-                                            arrange_mindmap_with_options(
+                                            arrange_mindmap_with_groups(
                                                 &mut self.document.mind_nodes,
+                                                &self.document.mind_groups,
                                                 self.document.mind_layout,
                                                 self.document.mind_structure,
                                                 self.document.mind_layout_options,
@@ -1642,6 +1709,7 @@ impl App {
                                     self.selected_nodes.clear();
                                     self.selected_nodes.extend(self.selected_node.iter().cloned());
                                     self.view.mindmap.focus_editor = true;
+                                    self.view.mindmap.select_new_node_text = false;
                                 }
                                 if released
                                     && !self.view.mindmap.moved
@@ -1697,6 +1765,10 @@ impl App {
                                 }
                                 self.view.mindmap.reset();
                             }
+                            arrange_summary_branches(
+                                &mut self.document.mind_nodes, &self.document.mind_groups,
+                                self.document.mind_layout, self.document.mind_layout_options,
+                            );
                             self.paint_surface(p);
                             let theme = *p.theme();
                             let (w, h) = p.size();
@@ -1848,10 +1920,13 @@ impl App {
                             }
                         });
                     let mut text_changed = false;
+                    let mut resized_node = None;
                     let mut node_input = response;
+                    let mut summary_editor_tab = false;
                     let mut remove_requested = false;
                     let mut editor_hovered = false;
                     let mut pan_from_editor = false;
+                    let mut node_editor_focused = false;
                     if let (Some(id), Some(editor_rect)) =
                         (self.view.mindmap.editing_node.clone(), editor_rect)
                     {
@@ -1882,38 +1957,33 @@ impl App {
                                 .overflow_hidden()
                                 .children(|ui| {
                                     ui.with_theme(editor_theme, |ui| {
-                                        ui.key(&node.id, |ui| {
-                                            let editing_text = self.view.mindmap.editing_text
-                                                || !ui.input().text.is_empty()
-                                                || ui.input().keys.iter().any(|key| {
-                                                    matches!(
-                                                        key,
-                                                        Key::SelectAll
-                                                            | Key::Left
-                                                            | Key::Right
-                                                            | Key::Up
-                                                            | Key::Down
-                                                            | Key::WordLeft
-                                                            | Key::WordRight
-                                                            | Key::Home
-                                                            | Key::End
-                                                    )
-                                                });
-                                            if !editing_text {
-                                                remove_requested |= ui.take_key(Key::Delete)
-                                                    || ui.take_key(Key::Backspace);
-                                            }
+                                        ui.key(&id, |ui| {
                                             let text_before_pan =
                                                 ((space && pressed) || middle_pressed)
                                                 .then(|| node.text.clone());
+                                            let node_before = node.clone();
+                                            let size_before =
+                                                (node_half_width(node), node_half_height(node));
+                                            let single_line = node_text_line_count(node) == 1;
                                             let editor = ui
                                                 .text_input(&mut node.text)
+                                                .multiline(1)
                                                 .w_fill()
                                                 .h_fill()
                                                 .unframed()
                                                 .autofocus()
-                                                .aria_label("节点文字")
-                                                .response();
+                                                .aria_label("节点文字");
+                                            let editor = if single_line {
+                                                editor.no_wrap()
+                                            } else {
+                                                editor
+                                            }.response();
+                                            let editor_will_focus =
+                                                editor.focused() || self.view.mindmap.focus_editor;
+                                            node_editor_focused = editor_will_focus;
+                                            let exit_editor = editor_will_focus
+                                                && ui.input().keys.contains(&Key::Escape);
+                                            ui.set_scroll_offset(&editor, 0.0);
                                             editor_hovered = editor.hovered();
                                             pan_from_editor = editor_hovered
                                                 && ((space && pressed) || middle_pressed);
@@ -1924,15 +1994,16 @@ impl App {
                                             }
                                             if self.view.mindmap.focus_editor {
                                                 ui.focus(&editor);
+                                                if self.view.mindmap.select_new_node_text {
+                                                    ui.select_text(&editor, 0..node.text.len());
+                                                    self.view.mindmap.select_new_node_text = false;
+                                                }
                                                 self.view.mindmap.focus_editor = false;
                                             }
-                                            text_changed |= editor.changed() && !pan_from_editor;
-                                            if editor.focused()
-                                                && (editing_text
-                                                    || editor.changed()
-                                                    || editor.pasted())
-                                            {
-                                                self.view.mindmap.editing_text = true;
+                                            let changed = editor.changed() && !pan_from_editor;
+                                            text_changed |= changed;
+                                            if changed && size_before != (node_half_width(node), node_half_height(node)) {
+                                                resized_node = Some((node_before, size_before));
                                             }
                                             if ui
                                                 .context_menu(&editor)
@@ -1952,7 +2023,17 @@ impl App {
                                             {
                                                 remove_requested = true;
                                             }
+                                            self.view.mindmap.node_editor = Some(editor);
+                                            self.view.mindmap.node_editor_layout = Some((
+                                                id.clone(), node.text.clone(),
+                                                node_font(node, self.zoom), self.zoom,
+                                            ));
                                             node_input = editor;
+                                            if exit_editor {
+                                                self.view.mindmap.stop_editing();
+                                                ui.clear_focus();
+                                                ui.request_repaint();
+                                            }
                                         });
                                     });
                                 });
@@ -1976,6 +2057,9 @@ impl App {
                                 .map(|bounds| (bounds, (8.0, 12.0), 12.0, theme.accent))
                         };
                         if let Some((bounds, inset, font_size, foreground)) = annotation {
+                            let is_summary_annotation = self.document.mind_groups.iter().any(|group| {
+                                group.id == id && group.kind == MindMapGroupKind::Summary
+                            });
                             let text = if self.view.mindmap.selected_group.as_ref() == Some(&id) {
                                 self.document
                                     .mind_groups
@@ -2030,9 +2114,12 @@ impl App {
                                                         self.view.mindmap.focus_editor = false;
                                                     }
                                                     changed = editor.changed() && !pan_from_editor;
+                                                    summary_editor_tab = ui.input().preedit.is_empty()
+                                                        && ui.key_pressed_on(&editor, Key::Tab)
+                                                        && is_summary_annotation;
                                                     if editor.submitted() && ui.input().preedit.is_empty() {
                                                         self.view.mindmap.stop_editing();
-                                                        ui.clear_focus();
+                                                        ui.focus(&response);
                                                         ui.request_repaint();
                                                     }
                                                 });
@@ -2071,7 +2158,7 @@ impl App {
                     }
                     if (self.selected_node.is_some()
                         || self.view.mindmap.selected_relation.is_some())
-                        && self.view.mindmap.editing_node.is_none()
+                        && !node_editor_focused
                         && self.view.mindmap.editing_annotation.is_none()
                         && (ui.key_pressed_on(&response, Key::Delete)
                             || ui.key_pressed_on(&response, Key::Backspace))
@@ -2092,16 +2179,24 @@ impl App {
                         ui.clear_focus();
                         ui.request_repaint();
                     }
+                    let summary_id = self.view.mindmap.selected_group.as_ref().filter(|id| {
+                        self.document.mind_groups.iter().any(|group| {
+                            &group.id == *id && group.kind == MindMapGroupKind::Summary
+                        })
+                    }).cloned();
                     let node_id = self.view.mindmap.editing_node.as_ref()
-                        .or(self.selected_node.as_ref());
-                    let add_key = [Key::Enter, Key::Tab].into_iter().find(|&key| {
-                        self.view.mindmap.editing_annotation.is_none()
-                            && ui.input().preedit.is_empty()
-                            && ui.key_pressed_on(&node_input, key)
+                        .or(self.selected_node.as_ref()).or(summary_id.as_ref());
+                    let add_key = summary_editor_tab.then_some(Key::Tab)
+                        .or(editor_key.filter(|&key| key != Key::Enter)).or_else(|| {
+                        [Key::Enter, Key::Tab].into_iter().find(|&key| {
+                            self.view.mindmap.editing_annotation.is_none()
+                                && ui.input().preedit.is_empty()
+                                && ui.key_pressed_on(&node_input, key)
+                        })
                     });
                     if let (Some(id), Some(key)) = (node_id, add_key) {
                         ui.take_key(key);
-                        let parent = if key == Key::Tab {
+                        let parent = if key == Key::Tab || summary_id.as_ref() == Some(id) {
                             Some(id.clone())
                         } else {
                             self.document
@@ -2115,6 +2210,18 @@ impl App {
                             ui.request_repaint();
                         }
                     } else if text_changed {
+                        if let Some((previous_node, previous_size)) = resized_node.as_ref().filter(|_| {
+                            layout_options.requires_rearrangement(self.document.mind_structure)
+                        }) {
+                            resize_mindmap_node(
+                                &mut self.document.mind_nodes,
+                                previous_node,
+                                *previous_size,
+                                self.document.mind_layout,
+                                self.document.mind_structure,
+                                layout_options,
+                            );
+                        }
                         if !remove_requested {
                             history_edit = self
                                 .view
@@ -2124,6 +2231,12 @@ impl App {
                                 .map(HistoryEdit::Text);
                         }
                         self.changed();
+                        ui.request_repaint();
+                    }
+                    if editor_key == Some(Key::Enter) {
+                        self.view.mindmap.stop_editing();
+                        ui.focus(&response);
+                        ui.request_repaint();
                     }
                     self.surface_navigation(ui, &response);
                     if self.view.mindmap.relation_from.is_some()
@@ -2835,8 +2948,9 @@ impl App {
                     node.border_pattern = None;
                     node.text_style = MindNodeTextStyle::default();
                 }
-                arrange_mindmap_with_options(
+                arrange_mindmap_with_groups(
                     &mut self.document.mind_nodes,
+                    &self.document.mind_groups,
                     self.document.mind_layout,
                     self.document.mind_structure,
                     self.document.mind_layout_options,
@@ -2984,11 +3098,30 @@ impl App {
                 self.view.mindmap.focus_editor = false;
             }
             if style_changed {
+                if (node_style_changed || shape_changed || reset_style)
+                    && self
+                        .document
+                        .mind_layout_options
+                        .requires_rearrangement(self.document.mind_structure)
+                {
+                    set_node_layout_style(self.document.mind_style);
+                    arrange_mindmap_with_groups(
+                        &mut self.document.mind_nodes,
+                        &self.document.mind_groups,
+                        self.document.mind_layout,
+                        self.document.mind_structure,
+                        self.document.mind_layout_options,
+                    );
+                }
                 self.changed();
                 ui.request_repaint();
             }
         });
         if self.document != before.document {
+            arrange_summary_branches(
+                &mut self.document.mind_nodes, &self.document.mind_groups,
+                self.document.mind_layout, self.document.mind_layout_options,
+            );
             if history_edit.is_none() || self.view.mindmap.history_edit != history_edit {
                 if self.view.mindmap.undo.len() == HISTORY_LIMIT {
                     self.view.mindmap.undo.remove(0);
@@ -3057,9 +3190,16 @@ impl App {
         self.view.mindmap.tool = MindMapTool::Select;
         self.view.mindmap.relation_from = None;
         self.view.mindmap.editing_annotation = None;
+        self.view.mindmap.selected_group = None;
+        self.view.mindmap.selected_relation = None;
+        let summary_anchor = parent.as_ref().and_then(|id| {
+            self.document.mind_groups.iter().find(|group| &group.id == id)
+                .and_then(|group| summary_node(group, &self.document.mind_nodes, self.document.mind_layout))
+        });
         let anchor = parent
             .as_ref()
-            .and_then(|id| self.document.mind_nodes.iter().find(|node| &node.id == id));
+            .and_then(|id| self.document.mind_nodes.iter().find(|node| &node.id == id))
+            .or(summary_anchor.as_ref());
         let sibling = self
             .document
             .mind_nodes
@@ -3092,8 +3232,9 @@ impl App {
         self.selected_nodes.insert(id.clone());
         self.view.mindmap.editing_node = Some(id.clone());
         self.view.mindmap.focus_editor = true;
+        self.view.mindmap.select_new_node_text = true;
         self.document.mind_nodes.push(MindNode {
-            id,
+            id: id.clone(),
             text: "新想法".into(),
             pos,
             parent,
@@ -3104,18 +3245,45 @@ impl App {
             border_pattern: self.document.mind_border_pattern,
             ..MindNode::default()
         });
-        if self.document.mind_structure != MindMapStructure::Logic
-            || self.document.mind_layout_options.auto_balance
-            || self.document.mind_layout_options.compact
-            || self.document.mind_layout_options.align_siblings
+        if self
+            .document
+            .mind_layout_options
+            .requires_rearrangement(self.document.mind_structure)
         {
-            arrange_mindmap_with_options(
+            let main_node_position = self
+                .document
+                .mind_nodes
+                .iter()
+                .find(|node| node.parent.is_none())
+                .map(|node| node.pos);
+            arrange_mindmap_with_groups(
                 &mut self.document.mind_nodes,
+                &self.document.mind_groups,
                 self.document.mind_layout,
                 self.document.mind_structure,
                 self.document.mind_layout_options,
             );
+            if let (Some(position), Some(main_node)) = (
+                main_node_position,
+                self.document
+                    .mind_nodes
+                    .iter()
+                    .find(|node| node.parent.is_none()),
+            ) {
+                let offset = [
+                    position[0] - main_node.pos[0],
+                    position[1] - main_node.pos[1],
+                ];
+                for node in &mut self.document.mind_nodes {
+                    node.pos[0] += offset[0];
+                    node.pos[1] += offset[1];
+                }
+            }
         }
+        arrange_summary_branches(
+            &mut self.document.mind_nodes, &self.document.mind_groups,
+            self.document.mind_layout, self.document.mind_layout_options,
+        );
         self.changed();
     }
 
@@ -3151,7 +3319,6 @@ impl App {
         self.view.mindmap.editing_node = None;
         self.view.mindmap.editing_annotation = (kind == MindMapGroupKind::Summary).then_some(id);
         self.view.mindmap.focus_editor = kind == MindMapGroupKind::Summary;
-        self.view.mindmap.editing_text = false;
         self.changed();
     }
 
@@ -3180,7 +3347,6 @@ impl App {
         self.view.mindmap.editing_node = None;
         self.view.mindmap.editing_annotation = Some(id);
         self.view.mindmap.focus_editor = true;
-        self.view.mindmap.editing_text = false;
         self.changed();
     }
 
@@ -3242,13 +3408,14 @@ impl App {
             self.document.mind_relations.retain(|relation| {
                 !removed.contains(&relation.from) && !removed.contains(&relation.to)
             });
-            if self.document.mind_structure != MindMapStructure::Logic
-                || self.document.mind_layout_options.auto_balance
-                || self.document.mind_layout_options.compact
-                || self.document.mind_layout_options.align_siblings
+            if self
+                .document
+                .mind_layout_options
+                .requires_rearrangement(self.document.mind_structure)
             {
-                arrange_mindmap_with_options(
+                arrange_mindmap_with_groups(
                     &mut self.document.mind_nodes,
+                    &self.document.mind_groups,
                     self.document.mind_layout,
                     self.document.mind_structure,
                     self.document.mind_layout_options,
@@ -4638,6 +4805,10 @@ mod tests {
         session.context.input.text = "子主题".into();
         session.frame();
         session.key(Key::Tab);
+        session.key(Key::Enter);
+        assert_eq!(session.app.document.mind_nodes.len(), 2);
+        assert!(session.app.view.mindmap.editing_node.is_none());
+        assert_eq!(session.app.selected_node.as_deref(), Some("node-1"));
         session.key(Key::Enter);
         assert_eq!(
             session

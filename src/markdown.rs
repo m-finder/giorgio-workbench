@@ -471,18 +471,77 @@ fn text_of(spans: &[Span]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
 }
 
-fn ordered_list_continuation(source: &str, caret: usize) -> Option<String> {
-    let line = source.get(..caret)?.strip_suffix('\n')?;
-    let line = &line[line.rfind('\n').map_or(0, |i| i + 1)..];
-    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-    let content = &line[indent..];
-    let digits = content.bytes().take_while(u8::is_ascii_digit).count();
-    let number = content[..digits].parse::<u64>().ok()?.checked_add(1)?;
-    let item = content[digits..].strip_prefix(". ")?;
-    if item.trim().is_empty() {
+fn list_continuation(
+    source: &str,
+    caret: usize,
+    enters: usize,
+) -> Option<(Range<usize>, String)> {
+    if enters == 0 {
         return None;
     }
-    Some(format!("{}{number}. ", &line[..indent]))
+    let newline_start = caret.checked_sub(enters)?;
+    if !source.get(newline_start..caret)?.bytes().all(|byte| byte == b'\n') {
+        return None;
+    }
+    let before = source.get(..newline_start)?;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line = &before[line_start..];
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let mut content = &line[indent..];
+    let mut prefix = line[..indent].to_owned();
+    let mut quoted = false;
+    while let Some(rest) = content.strip_prefix('>') {
+        quoted = true;
+        content = rest.trim_start_matches([' ', '\t']);
+        let spacing = &rest[..rest.len() - content.len()];
+        prefix.push('>');
+        prefix.push_str(if spacing.is_empty() { " " } else { spacing });
+    }
+    let digits = content.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = if content.starts_with(['-', '*', '+']) {
+        Some((1, content[..1].to_owned()))
+    } else if (1..=9).contains(&digits) && content[digits..].starts_with(['.', ')']) {
+        let number = content[..digits].parse::<u64>().ok()?.checked_add(1)?;
+        Some((digits + 1, format!("{number}{}", &content[digits..digits + 1])))
+    } else {
+        None
+    };
+    if let Some((length, marker)) = marker.filter(|(length, _)| {
+        content[*length..].is_empty() || content[*length..].starts_with([' ', '\t'])
+    }) {
+        let rest = &content[length..];
+        content = rest.trim_start_matches([' ', '\t']);
+        let spacing = &rest[..rest.len() - content.len()];
+        prefix.push_str(&marker);
+        prefix.push_str(if spacing.is_empty() { " " } else { spacing });
+        if let Some(rest) = content
+            .strip_prefix("[ ]")
+            .or_else(|| content.strip_prefix("[x]"))
+            .or_else(|| content.strip_prefix("[X]"))
+            .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        {
+            content = rest.trim_start_matches([' ', '\t']);
+            let spacing = &rest[..rest.len() - content.len()];
+            prefix.push_str("[ ]");
+            prefix.push_str(if spacing.is_empty() { " " } else { spacing });
+        }
+    } else if !quoted {
+        return None;
+    }
+    if Parser::new(source).into_offset_iter().any(|(event, range)| {
+        matches!(event, Event::Start(Tag::CodeBlock(_)))
+            && range.contains(&newline_start)
+    }) {
+        return None;
+    }
+    let after = source.get(caret..)?.split('\n').next().unwrap_or_default();
+    if content.trim().is_empty() && after.trim().is_empty() {
+        Some((line_start..caret, "\n".repeat(enters - 1)))
+    } else if enters > 1 && after.trim().is_empty() {
+        Some((newline_start..caret, "\n".repeat(enters - 1)))
+    } else {
+        Some((newline_start..caret, format!("\n{prefix}").repeat(enters)))
+    }
 }
 
 fn slice_spans(spans: &[Span], range: Range<usize>) -> Vec<Span> {
@@ -1044,17 +1103,25 @@ impl App {
                                 }
                                 editor = Some(input);
                                 self.view.history.text_focused |= input.focused();
-                                if ui.key_pressed_on(&input, cpui::Key::Enter) {
+                                if input.changed()
+                                    && ui.key_pressed_on(&input, cpui::Key::Enter)
+                                    && !ui.input().shift
+                                    && ui.input().preedit.is_empty()
+                                {
                                     if let Some(selection) = ui.text_selection(&input) {
-                                        if let Some(prefix) = ordered_list_continuation(
+                                        let enters = ui
+                                            .input()
+                                            .keys
+                                            .iter()
+                                            .filter(|&&key| key == cpui::Key::Enter)
+                                            .count();
+                                        if let Some((range, text)) = list_continuation(
                                             &self.document.markdown,
                                             selection.caret,
+                                            enters,
                                         ) {
-                                            ui.replace_text(
-                                                &input,
-                                                selection.caret..selection.caret,
-                                                &prefix,
-                                            );
+                                            ui.take_key(cpui::Key::Enter);
+                                            ui.replace_text(&input, range, &text);
                                         }
                                     }
                                 }

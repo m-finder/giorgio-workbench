@@ -3,7 +3,7 @@ use crate::mindmap_layout::{paint_mindmap_connections, paint_structure_grid};
 use crate::mindmap_render::node_appearance;
 use crate::mindmap_render::{
     group_bounds, node_half_height, node_half_width, paint_group, paint_node_with_style,
-    paint_relation, parse_map_color, relation_bounds,
+    paint_relation, parse_map_color, relation_bounds, set_node_layout_style,
 };
 use crate::model::{Document, MindMapLayout, MindMapLineStyle, MindNode, MindNodeTextAlign};
 use crate::obsidian_canvas::{
@@ -158,6 +158,7 @@ pub fn export_mindmap_document_png(
     document: &Document,
     theme: Theme,
 ) -> io::Result<()> {
+    set_node_layout_style(document.mind_style);
     let mut bounds: Option<(f32, f32, f32, f32)> = None;
     for node in &document.mind_nodes {
         let [x, y] = node.pos;
@@ -167,7 +168,7 @@ pub fn export_mindmap_document_png(
                 "invalid node coordinates",
             ));
         }
-        let (half_width, half_height) = document.mind_structure.half_size(node);
+        let (half_width, half_height) = document.mind_structure.half_size(node, &document.mind_nodes);
         bounds = Some(match bounds {
             Some((min_x, min_y, max_x, max_y)) => (
                 min_x.min(x - half_width),

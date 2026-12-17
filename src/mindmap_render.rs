@@ -4,7 +4,9 @@ use crate::model::{
     MindMapLineStyle, MindMapLineWidth, MindMapRelation, MindNode, MindNodeTextAlign,
 };
 use crate::palette;
-use cpui::{Color, FillRule, Font, Painter, Path, Rect, Theme};
+use cpui::{Color, FillRule, Font, FontSet, FontSystem, Painter, Path, Rect, Theme};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ops::Range, rc::Rc};
+use unicode_segmentation::UnicodeSegmentation;
 
 mod shapes;
 pub use shapes::paint_shape_preview;
@@ -12,29 +14,222 @@ pub use shapes::paint_shape_preview;
 pub const ACCENT: Color = palette::BLUE;
 pub const NODE_HALF_WIDTH: f32 = 60.0;
 pub const NODE_HALF_HEIGHT: f32 = 20.0;
+const NODE_MAX_WIDTH: f32 = 240.0;
+const NODE_TEXT_PADDING: f32 = 8.0;
+const NODE_CARET_SPACE: f32 = 2.0;
+
+#[derive(Clone)]
+struct NodeTextLayout {
+    text: String,
+    font: Font,
+    shape: MindMapStyle,
+    root: bool,
+    half_size: (f32, f32),
+    min_half_height: f32,
+    editor_height: Option<f32>,
+    lines: Vec<Range<usize>>,
+    line_height: f32,
+    advance: f32,
+}
+
+struct NodeLayoutCache {
+    fonts: Option<FontSystem>,
+    shape: MindMapStyle,
+    layouts: BTreeMap<String, Rc<NodeTextLayout>>,
+}
+
+thread_local! {
+    static NODE_LAYOUTS: RefCell<NodeLayoutCache> = RefCell::new(NodeLayoutCache {
+        fonts: FontSystem::new(&FontSet::default()).ok(),
+        shape: MindMapStyle::Rounded,
+        layouts: BTreeMap::new(),
+    });
+}
+
+pub fn set_node_layout_style(shape: MindMapStyle) {
+    NODE_LAYOUTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.shape != shape {
+            cache.shape = shape;
+            cache.layouts.clear();
+        }
+    });
+}
 
 pub fn node_half_width(node: &MindNode) -> f32 {
-    if node.shape == Some(MindMapStyle::Circle) {
-        node_half_height(node)
-    } else if node.parent.is_none() {
-        80.0
-    } else {
-        NODE_HALF_WIDTH
-    }
+    node_text_layout(node).half_size.0
 }
 
 pub fn node_half_height(node: &MindNode) -> f32 {
+    node_text_layout(node).half_size.1
+}
+
+pub fn node_text_line_count(node: &MindNode) -> usize {
+    node_text_layout(node).lines.len()
+}
+
+pub fn set_node_editor_height(node: &MindNode, height: f32) -> bool {
+    let layout = node_text_layout(node);
+    let half_height = layout.min_half_height.max((height + NODE_TEXT_PADDING * 2.0) / 2.0);
+    let changed = (layout.half_size.1 - half_height).abs() > 0.01;
+    NODE_LAYOUTS.with(|cache| {
+        if let Some(layout) = cache.borrow_mut().layouts.get_mut(&node.id) {
+            let layout = Rc::make_mut(layout);
+            layout.half_size.1 = half_height;
+            layout.editor_height = Some(height);
+        }
+    });
+    changed
+}
+
+pub(crate) fn with_node_half_size(
+    node: &MindNode,
+    half_size: (f32, f32),
+    action: impl FnOnce(),
+) {
+    let original = NODE_LAYOUTS.with(|cache| cache.borrow().layouts.get(&node.id).cloned());
+    let mut layout = (*node_text_layout(node)).clone();
+    layout.half_size = half_size;
+    NODE_LAYOUTS.with(|cache| {
+        cache.borrow_mut().layouts.insert(node.id.clone(), Rc::new(layout));
+    });
+    action();
+    NODE_LAYOUTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(original) = original {
+            cache.layouts.insert(node.id.clone(), original);
+        } else {
+            cache.layouts.remove(&node.id);
+        }
+    });
+}
+
+pub(crate) fn node_min_half_size(node: &MindNode) -> (f32, f32) {
+    NODE_LAYOUTS.with(|cache| {
+        node_base_half_size(node, node.shape.unwrap_or(cache.borrow().shape))
+    })
+}
+
+fn node_base_half_size(node: &MindNode, shape: MindMapStyle) -> (f32, f32) {
     use MindMapStyle::*;
     let tall = matches!(
-        node.shape,
-        Some(Circle | Diamond | Heart | Star | Gem | Shield | Drop | Cloud)
+        shape,
+        Circle | Diamond | Heart | Star | Gem | Shield | Drop | Cloud
     );
-    match (tall, node.parent.is_none()) {
+    let height = match (tall, node.parent.is_none()) {
         (true, true) => 40.0,
         (true, false) => 31.0,
         (false, true) => 26.0,
         (false, false) => NODE_HALF_HEIGHT,
+    };
+    let width = if shape == Circle {
+        height
+    } else if node.parent.is_none() {
+        80.0
+    } else {
+        NODE_HALF_WIDTH
+    };
+    (width, height)
+}
+
+fn wrap_node_text(
+    text: &str,
+    width: f32,
+    mut measure: impl FnMut(&str) -> f32,
+) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut base = 0;
+    for paragraph in text.split('\n') {
+        let mut start = 0;
+        let mut end = 0;
+        for (at, word) in paragraph.split_word_bound_indices() {
+            let word_end = at + word.len();
+            if end > start && measure(paragraph[start..word_end].trim_end()) > width {
+                let trimmed_end = start + paragraph[start..end].trim_end().len();
+                lines.push(base + start..base + trimmed_end);
+                start = at;
+                end = at;
+            }
+            for (offset, grapheme) in word.grapheme_indices(true) {
+                let next = at + offset + grapheme.len();
+                if end > start && measure(paragraph[start..next].trim_end()) > width {
+                    let trimmed_end = start + paragraph[start..end].trim_end().len();
+                    lines.push(base + start..base + trimmed_end);
+                    start = at + offset;
+                }
+                end = next;
+            }
+        }
+        let trimmed_end = start + paragraph[start..].trim_end().len();
+        lines.push(base + start..base + trimmed_end);
+        base += paragraph.len() + 1;
     }
+    lines
+}
+
+fn node_text_layout(node: &MindNode) -> Rc<NodeTextLayout> {
+    NODE_LAYOUTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let font = node_font(node, 1.0);
+        let shape = node.shape.unwrap_or(cache.shape);
+        let root = node.parent.is_none();
+        if let Some(layout) = cache.layouts.get(&node.id).filter(|layout| {
+            layout.text == node.text
+                && layout.font == font
+                && layout.shape == shape
+                && layout.root == root
+        }) {
+            return Rc::clone(layout);
+        }
+        let measure = |text: &str| {
+            cache.fonts.as_ref().map_or_else(
+                || text.graphemes(true).count() as f32 * font.size,
+                |fonts| fonts.measure(font, text).max(fonts.measure(Font::ui(font.size), text)),
+            )
+        };
+        let minimum = node_base_half_size(node, shape);
+        let min_width = minimum.0 * 2.0;
+        let text_width = |width| {
+            shapes::text_bounds(shape, Rect::new(0.0, 0.0, width, minimum.1 * 2.0), 1.0).w
+        };
+        let min_text_width = text_width(min_width);
+        let max_text_width = text_width(NODE_MAX_WIDTH);
+        let natural_width = node.text.split('\n').map(|text| measure(text)).fold(0.0, f32::max)
+            + NODE_CARET_SPACE;
+        let width = (min_width
+            + (natural_width - min_text_width).max(0.0)
+                * (NODE_MAX_WIDTH - min_width) / (max_text_width - min_text_width))
+            .ceil()
+            .clamp(min_width, NODE_MAX_WIDTH);
+        let lines = wrap_node_text(&node.text, text_width(width) - NODE_CARET_SPACE, measure);
+        let line_height = cache.fonts.as_ref().map_or(font.size * 1.3, |fonts| {
+            let metrics = fonts.metrics(font);
+            (metrics.ascent + metrics.descent).ceil()
+        });
+        let advance = (font.size * 1.5).max(line_height).round();
+        let height = (line_height + advance * lines.len().saturating_sub(1) as f32
+            + NODE_TEXT_PADDING * 2.0)
+            .ceil()
+            .max(minimum.1 * 2.0)
+            .max(if shape == MindMapStyle::Circle { width } else { 0.0 });
+        let layout = Rc::new(NodeTextLayout {
+            text: node.text.clone(),
+            font,
+            shape,
+            root,
+            half_size: (width / 2.0, height / 2.0),
+            min_half_height: height / 2.0,
+            editor_height: None,
+            lines,
+            line_height,
+            advance,
+        });
+        if cache.layouts.len() >= 1024 {
+            cache.layouts.clear();
+        }
+        cache.layouts.insert(node.id.clone(), Rc::clone(&layout));
+        layout
+    })
 }
 
 pub fn node_font(node: &MindNode, zoom: f32) -> Font {
@@ -631,10 +826,29 @@ pub fn paint_connection(
     );
 }
 
+pub fn group_member_ids(group: &MindMapGroup, nodes: &[MindNode]) -> BTreeSet<String> {
+    let mut ids: BTreeSet<_> = group.node_ids.iter().cloned().collect();
+    if group.kind == MindMapGroupKind::Summary {
+        loop {
+            let count = ids.len();
+            for node in nodes {
+                if node.parent.as_ref().is_some_and(|parent| ids.contains(parent)) {
+                    ids.insert(node.id.clone());
+                }
+            }
+            if ids.len() == count {
+                break;
+            }
+        }
+    }
+    ids
+}
+
 fn group_member_bounds(group: &MindMapGroup, nodes: &[MindNode]) -> Option<Rect> {
+    let ids = group_member_ids(group, nodes);
     let members = nodes
         .iter()
-        .filter(|node| group.node_ids.iter().any(|id| id == &node.id));
+        .filter(|node| ids.contains(&node.id));
     let mut bounds: Option<(f32, f32, f32, f32)> = None;
     for node in members {
         let next = (
@@ -669,21 +883,31 @@ fn summary_geometry(
     layout: MindMapLayout,
 ) -> Option<SummaryGeometry> {
     let members = group_member_bounds(group, nodes)?;
+    let anchor_bounds = if group.kind == MindMapGroupKind::Summary {
+        let mut anchor = group.clone();
+        anchor.kind = MindMapGroupKind::Boundary;
+        group_member_bounds(&anchor, nodes)?
+    } else {
+        members
+    };
     let bracket_gap = 28.0;
     let bracket_depth = 20.0;
     let connector_length = 18.0;
     let label_width = 140.0;
     let label_height = 40.0;
-    let center = (members.x + members.w / 2.0, members.y + members.h / 2.0);
+    let center = (
+        anchor_bounds.x + anchor_bounds.w / 2.0,
+        anchor_bounds.y + anchor_bounds.h / 2.0,
+    );
     let point = |depth: f32, across: f32| match layout {
         MindMapLayout::Right => (members.right() + bracket_gap + depth, center.1 + across),
         MindMapLayout::Left => (members.x - bracket_gap - depth, center.1 + across),
         MindMapLayout::Down => (center.0 + across, members.bottom() + bracket_gap + depth),
     };
     let half_span = if layout == MindMapLayout::Down {
-        members.w / 2.0 + 12.0
+        (center.0 - members.x).max(members.right() - center.0) + 12.0
     } else {
-        members.h / 2.0 + 12.0
+        (center.1 - members.y).max(members.bottom() - center.1) + 12.0
     };
     let bracket = (0..=40)
         .map(|step| {
@@ -708,6 +932,23 @@ fn summary_geometry(
         bracket,
         connector: [point(bracket_depth, 0.0), label_edge],
         label,
+    })
+}
+
+pub fn summary_node(
+    group: &MindMapGroup,
+    nodes: &[MindNode],
+    layout: MindMapLayout,
+) -> Option<MindNode> {
+    if group.kind != MindMapGroupKind::Summary {
+        return None;
+    }
+    let label = summary_geometry(group, nodes, layout)?.label;
+    Some(MindNode {
+        id: group.id.clone(),
+        pos: [label.x + label.w / 2.0, label.y + label.h / 2.0],
+        parent: Some(group.id.clone()),
+        ..MindNode::default()
     })
 }
 
@@ -1587,44 +1828,81 @@ pub fn paint_node_with_style(
         }
     }
     let font = node_font(node, zoom);
+    let layout = node_text_layout(node);
     let rect = shapes::text_bounds(appearance.style, rect, zoom);
-    let mut text = node.text.replace('\n', " ");
-    if p.measure(font, &text) > rect.w {
-        while !text.is_empty() && p.measure(font, &format!("{text}…")) > rect.w {
-            text.pop();
-        }
-        text.push('…');
-    }
-    let text_width = p.measure(font, &text);
-    let text_origin = (
-        match node.text_style.align {
-            MindNodeTextAlign::Left => rect.x,
-            MindNodeTextAlign::Center => rect.x + (rect.w - text_width) / 2.0,
-            MindNodeTextAlign::Right => rect.right() - text_width,
-        },
-        rect.y + rect.h / 2.0 - font.size * (9.0 / 14.0),
+    let rect = Rect::new(
+        rect.x,
+        rect.y,
+        (rect.w - NODE_CARET_SPACE * zoom).max(1.0),
+        rect.h,
     );
-    if !editing {
-        p.text(font, text_origin, text, appearance.text);
-        for (enabled, offset) in [
-            (node.text_style.underline, font.size * 1.15),
-            (node.text_style.strikethrough, font.size * 0.65),
-        ] {
-            if enabled {
-                p.line(
-                    (text_origin.0, text_origin.1 + offset),
-                    (text_origin.0 + text_width, text_origin.1 + offset),
-                    zoom.max(font.size / 14.0),
-                    appearance.text,
-                );
+    let wrapped;
+    let lines = if appearance.style == layout.shape {
+        &layout.lines
+    } else {
+        wrapped = wrap_node_text(&node.text, rect.w / zoom, |text| {
+            p.measure(layout.font, text)
+                .max(p.measure(Font::ui(layout.font.size), text))
+        });
+        &wrapped
+    };
+    let text_height = (layout.line_height
+        + layout.advance * lines.len().saturating_sub(1) as f32) * zoom;
+    let top = rect.y + (rect.h - text_height) / 2.0;
+    let mut editor_x = rect.x;
+    for (index, range) in lines.iter().enumerate() {
+        let text = &node.text[range.clone()];
+        let text_width = p.measure(font, text);
+        let text_origin = (
+            match node.text_style.align {
+                MindNodeTextAlign::Left => rect.x,
+                MindNodeTextAlign::Center => rect.x + (rect.w - text_width) / 2.0,
+                MindNodeTextAlign::Right => rect.right() - text_width,
+            },
+            top + index as f32 * layout.advance * zoom,
+        );
+        if lines.len() == 1 {
+            editor_x = text_origin.0;
+        }
+        if !editing {
+            p.text(font, text_origin, text, appearance.text);
+            for (enabled, offset) in [
+                (node.text_style.underline, font.size * 1.15),
+                (node.text_style.strikethrough, font.size * 0.65),
+            ] {
+                if enabled {
+                    p.line(
+                        (text_origin.0, text_origin.1 + offset),
+                        (text_origin.0 + text_width, text_origin.1 + offset),
+                        zoom.max(font.size / 14.0),
+                        appearance.text,
+                    );
+                }
             }
         }
     }
+    let (editor_advance, editor_line) = NODE_LAYOUTS.with(|cache| {
+        let cache = cache.borrow();
+        let line = cache.fonts.as_ref().map_or(font.size * 1.3, |fonts| {
+            let metrics = fonts.metrics(Font::ui(font.size));
+            (metrics.ascent + metrics.descent).ceil()
+        });
+        ((font.size * 1.5).max(line).round(), line)
+    });
+    let editor_height = (editor_advance * lines.len() as f32 + 2.0)
+        .max(layout.editor_height.unwrap_or(0.0) * zoom);
+    let editor_top = rect.y
+        + (rect.h - editor_height + editor_advance - editor_line + 2.0) / 2.0;
+    let editor_width = if lines.len() == 1 {
+        (rect.right() - editor_x).max(p.measure(Font::ui(font.size), &node.text))
+    } else {
+        rect.right() - editor_x
+    } + NODE_CARET_SPACE;
     Rect::new(
-        text_origin.0,
-        text_origin.1,
-        rect.right() - text_origin.0,
-        rect.y + rect.h - 8.0 * zoom - text_origin.1,
+        editor_x,
+        editor_top,
+        editor_width.max(NODE_CARET_SPACE),
+        editor_height,
     )
 }
 
