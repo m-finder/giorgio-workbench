@@ -1355,6 +1355,7 @@ impl App {
         };
         let mut changed = false;
         let mut remove = None;
+        let mut clear_column = None;
         let mut moved = None;
         let mut drop_slot = None;
         let mut add = None;
@@ -1536,6 +1537,18 @@ impl App {
                                                     .collect::<Vec<_>>()
                                                     .join("\n"),
                                             );
+                                        }
+                                        if ui
+                                            .button("清空栏目")
+                                            .icon(IconName::Eraser)
+                                            .icon_only()
+                                            .ghost()
+                                            .small()
+                                            .tooltip("清空栏目")
+                                            .disabled(indices.is_empty())
+                                            .clicked()
+                                        {
+                                            clear_column = Some(column.id.clone());
                                         }
                                         if ui
                                             .button("删除栏目")
@@ -2036,6 +2049,49 @@ impl App {
                             });
                     },
                 );
+            }
+        }
+        if let Some(column_id) = clear_column {
+            let removed_indices: Vec<usize> = self
+                .document
+                .cards
+                .iter()
+                .enumerate()
+                .filter(|(_, card)| card.column_id == column_id)
+                .map(|(index, _)| index)
+                .collect();
+            if !removed_indices.is_empty() {
+                let remap_index = |index: Option<usize>| {
+                    index.and_then(|index| {
+                        (!removed_indices.contains(&index)).then(|| {
+                            index - removed_indices.partition_point(|&removed| removed < index)
+                        })
+                    })
+                };
+                let editing_removed = self.view.editing_card.is_some_and(|index| {
+                    removed_indices.binary_search(&index).is_ok()
+                });
+                self.view.selected_card = remap_index(self.view.selected_card);
+                self.view.editing_card = remap_index(self.view.editing_card);
+                self.view.card_preview = self
+                    .view
+                    .card_preview
+                    .and_then(|(index, rect)| remap_index(Some(index)).map(|index| (index, rect)));
+                self.view.card_landing = self.view.card_landing.take().and_then(|mut landing| {
+                    let index = remap_index(Some(landing.index))?;
+                    let source_index = remap_index(Some(landing.source_index))?;
+                    landing.index = index;
+                    landing.source_index = source_index;
+                    Some(landing)
+                });
+                self.document
+                    .cards
+                    .retain(|card| card.column_id != column_id);
+                if editing_removed {
+                    ui.clear_focus();
+                }
+                self.view.history.edit = None;
+                changed = true;
             }
         }
         if let Some(index) = remove {
