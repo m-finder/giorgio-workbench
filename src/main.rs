@@ -710,6 +710,7 @@ impl App {
     }
 
     fn open_document(&mut self, path: PathBuf) {
+        self.view.selected_folder = None;
         if path == self.path || !self.save_document() {
             return;
         }
@@ -1066,6 +1067,7 @@ impl App {
 
     fn update_entry_state(&mut self, source: &Path, target: Option<&Path>) {
         let remap = |path| remap_folder_path(path, source, target);
+        self.view.selected_folder = self.view.selected_folder.take().and_then(remap);
         self.folder = remap(std::mem::take(&mut self.folder))
             .unwrap_or_else(|| source.parent().unwrap_or(Path::new("")).to_owned());
         self.view.expanded = std::mem::take(&mut self.view.expanded)
@@ -1105,13 +1107,20 @@ impl App {
         }
     }
 
+    fn creation_parent(&self, kind: Create) -> &Path {
+        match kind {
+            Create::Folder => self.view.selected_folder.as_deref().unwrap_or(Path::new("")),
+            Create::Document(_) => &self.folder,
+        }
+    }
+
     fn create_entry(&mut self, kind: Create) {
         let name = self.new_name.trim().to_owned();
         if !valid_entry_name(&name) {
             self.error = Some("名称不能为空，也不能包含路径分隔符或特殊字符。".into());
             return;
         }
-        let path = self.folder.join(match kind {
+        let path = self.creation_parent(kind).join(match kind {
             Create::Folder => name.clone(),
             Create::Document(_) => format!("{}.md", name.trim_end_matches(".md")),
         });
@@ -1154,7 +1163,12 @@ impl App {
             self.create = None;
             self.new_name.clear();
             match kind {
-                Create::Folder => self.folder = path,
+                Create::Folder => {
+                    if let Some(parent) = &self.view.selected_folder {
+                        self.view.expanded.insert(parent.clone());
+                    }
+                    self.folder = path;
+                }
                 Create::Document(_) => {
                     self.path.clear();
                     self.open_document(path);

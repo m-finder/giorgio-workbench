@@ -58,6 +58,7 @@ pub(crate) struct ViewState {
     pub(crate) history: crate::history::History,
     pub(crate) hide_surface_grid: bool,
     pub(crate) expanded: BTreeSet<PathBuf>,
+    pub(crate) selected_folder: Option<PathBuf>,
     pub(crate) sort_descending: bool,
     pub(crate) sidebar_collapsed: bool,
     revealed_path: PathBuf,
@@ -156,6 +157,12 @@ struct EntryDrag {
     label: String,
 }
 
+impl EntryDrag {
+    fn can_move_to(&self, parent: &Path) -> bool {
+        !parent.starts_with(&self.path) && self.path.parent() != Some(parent)
+    }
+}
+
 struct EntryRename {
     path: PathBuf,
     is_dir: bool,
@@ -219,7 +226,6 @@ fn sidebar_color(mut color: Color, theme: &cpui::Theme) -> Color {
 enum TreeAction {
     Open(PathBuf),
     Rename(EntryRename),
-    Move(EntryDrag, PathBuf),
     Folder(PathBuf),
     Toggle(PathBuf),
     Color(PathBuf, Color),
@@ -569,14 +575,15 @@ impl App {
                 icon
             }
         };
-        ui.column()
+        let (drop_parent, sidebar) = ui
+            .column()
             .w(248)
             .h_fill()
             .px(14)
             .py(12)
             .gap(10)
             .bg(background)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 ui.text_input(&mut self.search)
                     .w_fill()
                     .icon(IconName::Search)
@@ -771,9 +778,15 @@ impl App {
                     0,
                     &mut rows,
                 );
+                if self.view.selected_folder.as_ref().is_some_and(|path| {
+                    !rows.iter().any(|(entry, _)| entry.is_dir && &entry.path == path)
+                }) {
+                    self.view.selected_folder = None;
+                }
+                let selected_path = self.view.selected_folder.as_ref().unwrap_or(&self.path);
                 let mut action = None;
                 let mut save_name = false;
-                let mut last_row_bottom = None;
+                let mut hovered_entry = None;
                 let list = ui
                     .list(rows.len())
                     .fill()
@@ -781,12 +794,10 @@ impl App {
                     .row_key(|i| &rows[i].0.path)
                     .show(|ui, index| {
                         let (entry, depth) = rows[index];
-                        let selected = self.path == entry.path;
-                        let can_hover = ui.drag_payload::<EntryDrag>().is_none_or(|drag| {
-                            entry.is_dir
-                                && !entry.path.starts_with(&drag.path)
-                                && drag.path.parent() != Some(entry.path.as_path())
-                        });
+                        let selected = selected_path == &entry.path;
+                        let can_hover = ui
+                            .drag_payload::<EntryDrag>()
+                            .is_none_or(|drag| entry.is_dir && drag.can_move_to(&entry.path));
                         let indent = depth as u32 * 15;
                         let expanded =
                             self.view.expanded.contains(&entry.path) || !query.is_empty();
@@ -880,10 +891,6 @@ impl App {
                                         });
                                 }
                             });
-                        if index + 1 == rows.len() {
-                            let rect = response.rect();
-                            last_row_bottom = Some(rect.y + rect.h);
-                        }
                         if response.clicked() && action.is_none() {
                             if entry.is_dir {
                                 action = Some(TreeAction::Folder(entry.path.clone()));
@@ -905,12 +912,10 @@ impl App {
                                 label: entry_label(entry).to_owned(),
                             });
                         }
+                        if ui.drop_target::<EntryDrag>(&response).hovered() {
+                            hovered_entry = Some(entry);
+                        }
                         if entry.is_dir {
-                            if let Some(drag) = ui.drop_target::<EntryDrag>(&response).drop() {
-                                if !entry.path.starts_with(&drag.path) {
-                                    action = Some(TreeAction::Move(drag, entry.path.clone()));
-                                }
-                            }
                             ui.context_menu(&response).children(|ui| {
                                 ui.menu_label("文件夹");
                                 if ui
@@ -920,6 +925,15 @@ impl App {
                                 {
                                     action = Some(TreeAction::Folder(entry.path.clone()));
                                     self.create = Some(Create::Document(DocumentKind::Markdown));
+                                    self.new_name.clear();
+                                }
+                                if ui
+                                    .menu_item("新建子目录")
+                                    .icon(IconName::FolderPlus)
+                                    .clicked()
+                                {
+                                    action = Some(TreeAction::Folder(entry.path.clone()));
+                                    self.create = Some(Create::Folder);
                                     self.new_name.clear();
                                 }
                                 if ui.menu_item("重命名").icon(IconName::Edit).clicked() {
@@ -972,38 +986,16 @@ impl App {
                             });
                         }
                     });
-                if last_row_bottom.is_some_and(|bottom| {
-                    ui.pointer().is_some_and(|(_, y)| y > bottom)
-                }) {
-                    if let Some(drag) = ui.drop_target::<EntryDrag>(&list).drop() {
-                        action = Some(TreeAction::Move(drag, PathBuf::new()));
-                    }
+                if list.clicked() && action.is_none() {
+                    self.view.selected_folder = None;
                 }
-                let dragging_nested_entry = ui.drag_payload::<EntryDrag>().is_some_and(|drag| {
-                    drag.path.parent().is_some_and(|p| !p.as_os_str().is_empty())
-                });
-                let was_dragging = ui.local_mut("nested-entry-drag", || false, |active| {
-                    std::mem::replace(active, dragging_nested_entry)
-                });
-                if dragging_nested_entry || was_dragging {
-                    let (_, root) = ui
-                        .row()
-                        .w_fill()
-                        .h(36)
-                        .px(6)
-                        .gap(6)
-                        .items_center()
-                        .rounded(theme.radius)
-                        .bg(theme.surface)
-                        .hover(|style| style.bg(theme.selection))
-                        .children_with_response(|ui| {
-                            ui.icon(IconName::FolderOpen).size(16);
-                            ui.text("工作区根目录");
-                        });
-                    if let Some(drag) = ui.drop_target::<EntryDrag>(&root).drop() {
-                        action = Some(TreeAction::Move(drag, PathBuf::new()));
+                let drop_parent = match hovered_entry {
+                    Some(entry) => entry.is_dir.then(|| entry.path.clone()),
+                    None if ui.pointer().is_some_and(|(_, y)| y >= list.rect().y) => {
+                        Some(PathBuf::new())
                     }
-                }
+                    None => None,
+                };
                 if let Some(drag) = ui.drag_payload::<EntryDrag>() {
                     let name = drag.label.clone();
                     let icon = if drag.is_dir {
@@ -1026,7 +1018,7 @@ impl App {
                     };
                     if !saved {
                         self.view.file_name = Some(rename);
-                        return;
+                        return None;
                     }
                 }
                 match action {
@@ -1041,12 +1033,10 @@ impl App {
                             ui.request_repaint();
                         }
                     }
-                    Some(TreeAction::Move(drag, parent)) => {
-                        if let Some(name) = drag.path.file_name() {
-                            self.change_entry(&drag.path, Some(&parent.join(name)), drag.is_dir);
-                        }
+                    Some(TreeAction::Folder(path)) => {
+                        self.view.selected_folder = Some(path.clone());
+                        self.folder = path;
                     }
-                    Some(TreeAction::Folder(path)) => self.folder = path,
                     Some(TreeAction::Toggle(path)) => {
                         if !self.view.expanded.remove(&path) {
                             self.view.expanded.insert(path);
@@ -1061,7 +1051,20 @@ impl App {
                     Some(TreeAction::Delete(path)) => self.delete_entry(path),
                     None => {}
                 }
+                drop_parent
             });
+        let Some(parent) = drop_parent else {
+            return;
+        };
+        if let Some(drag) = ui
+            .drop_target::<EntryDrag>(&sidebar)
+            .drop()
+            .filter(|drag| drag.can_move_to(&parent))
+        {
+            if let Some(name) = drag.path.file_name() {
+                self.change_entry(&drag.path, Some(&parent.join(name)), drag.is_dir);
+            }
+        }
     }
 
     fn toolbar(&mut self, ui: &mut Ui<'_>, sidebar: f32) {
@@ -2252,12 +2255,13 @@ impl App {
             };
             ui.dialog("create-entry").title(title).children(|ui| {
                 ui.column().w_fill().gap(14).children(|ui| {
+                    let parent = self.creation_parent(kind);
                     ui.text(format!(
                         "创建到：{}",
-                        if self.folder.as_os_str().is_empty() {
+                        if parent.as_os_str().is_empty() {
                             "工作区根目录".into()
                         } else {
-                            self.folder.to_string_lossy()
+                            parent.to_string_lossy()
                         }
                     ))
                     .text_sm()
