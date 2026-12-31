@@ -1,6 +1,6 @@
 [package]
 name = "giorgio-workbench"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 [[bin]]
@@ -26,7 +26,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "block2", "NSApplication", "NSCursor", "NSImage", "NSOpenPanel", "NSPanel", "NSResponder",
     "NSSavePanel", "NSView", "NSWindow",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSURL"] }
 
 [build-dependencies]
 winresource = "0.1.34"

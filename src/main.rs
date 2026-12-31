@@ -1250,8 +1250,11 @@ impl App {
 impl cpui::App for App {
     fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
         #[cfg(target_os = "macos")]
-        if macos::about_requested(ui) {
-            self.open_about(ui);
+        {
+            macos::set_application_icon();
+            if macos::about_requested(ui) {
+                self.open_about(ui);
+            }
         }
         if ui.window() != cpui::Window::MAIN {
             self.render(ui);

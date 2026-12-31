@@ -3,8 +3,10 @@ use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use objc2::encode::{Encode, Encoding};
 use objc2::runtime::{AnyObject, Imp, Sel};
 use objc2::{class, ffi, msg_send, sel, AnyThread, MainThreadMarker};
-use objc2_app_kit::{NSCursor, NSImage, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSView};
-use objc2_foundation::{NSPoint, NSString, NSURL};
+use objc2_app_kit::{
+    NSApplication, NSCursor, NSImage, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSView,
+};
+use objc2_foundation::{NSData, NSPoint, NSString, NSURL};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -17,6 +19,21 @@ static ABOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static WAKER: OnceLock<cpui::Waker> = OnceLock::new();
 
 pub(crate) type WorkspaceSelection = Rc<Cell<Option<Result<PathBuf, ()>>>>;
+
+pub(crate) fn set_application_icon() {
+    static INITIALIZED: OnceLock<()> = OnceLock::new();
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    INITIALIZED.get_or_init(|| {
+        let data = NSData::with_bytes(include_bytes!("../assets/gw.icns"));
+        let icon = NSImage::initWithData(NSImage::alloc(), &data)
+            .expect("embedded app icon must be a valid ICNS");
+        unsafe {
+            NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon));
+        }
+    });
+}
 
 pub(crate) fn show_workspace_dialog(
     ui: &cpui::Ui<'_>,
